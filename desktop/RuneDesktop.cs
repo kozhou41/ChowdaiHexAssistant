@@ -636,6 +636,8 @@ internal sealed partial class AssistantWindow : Form {
             if (!closing && running) RefreshHealth();
             if (UpgradeHandoff.Pending) ConfirmUpgrade();
             else if (!closing && !exitRequested) { RefreshReleaseNotice(); TryRetirement(); }
+            if (!closing && Visible && WindowState == FormWindowState.Normal && skin!=null && skin.CurrentPage=="draft")
+                skin.RefreshTeamPosition();
             if (!closing && Visible && WindowState == FormWindowState.Normal && skin!=null && skin.CurrentPage=="status") {
                 skin.AdminStatus(playbookReader.Status,playbookReader.CanRetry);
                 RefreshWindowMode();
@@ -2097,7 +2099,7 @@ internal sealed class OwnedJob : IDisposable {
 }
 internal sealed class ShortcutSettings {
     internal bool portraitOnCards, hoverBlueEdge;
-    internal bool draftRankEnabled=true, draftRankFrame;
+    internal bool draftRankEnabled=true, draftRankFrame, draftTeamOnRows;
     internal int draftRankFrameWidth=2;
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
@@ -2178,6 +2180,7 @@ internal sealed class ShortcutSettings {
         if(width!=null && width.GetAttribute("type")=="number" && Int32.TryParse(width.InnerText,out pixels) && pixels>=1 && pixels<=5)
             settings.draftRankFrameWidth=pixels;
         settings.team=DefaultOn(root["draft_team_enabled"]);
+        settings.draftTeamOnRows=ExplicitlyEnabled(root["draft_team_on_rows"]);
         settings.routes=DefaultOn(root["draft_routes_enabled"]);
         settings.loading=DefaultOn(root["loading_stats_enabled"]);
         settings.tab=DefaultOn(root["tab_strip_enabled"]);
@@ -2221,6 +2224,7 @@ internal sealed class ShortcutSettings {
         SetValue("draft_rank_frame", "boolean", draftRankFrame ? "true" : "false");
         SetValue("draft_rank_frame_width", "number", draftRankFrameWidth.ToString(System.Globalization.CultureInfo.InvariantCulture));
         SetValue("draft_team_enabled","boolean",team?"true":"false");
+        SetValue("draft_team_on_rows","boolean",draftTeamOnRows?"true":"false");
         SetValue("draft_routes_enabled","boolean",routes?"true":"false");
         SetValue("loading_stats_enabled","boolean",loading?"true":"false");
         SetValue("tab_strip_enabled","boolean",tab?"true":"false");

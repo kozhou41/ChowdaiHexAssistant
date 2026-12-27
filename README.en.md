@@ -6,7 +6,13 @@ A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. C
 
 **[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-**Upgrading from 0.1.94?** Click 下载新版 0.2.26 to open GitHub and download the EXE under Assets. Save any pending edits, then run the new file. You can leave the old app open. No separate uninstall is needed. Saved settings, personal builds and launch preferences carry over for the same Windows user.
+**Upgrading from 0.1.94?** Click 下载新版 0.2.27 to open GitHub and download the EXE under Assets. Save any pending edits, then run the new file. You can leave the old app open. No separate uninstall is needed. Saved settings, personal builds and launch preferences carry over for the same Windows user.
+
+### Team positions in 0.2.27
+
+Go to **助手设置 → 选人与加载 → 队友信息** to choose where to show team stats. **左侧栏** uses the full left panel by default. If it does not fit, the settings page highlights **队友楼层** and explains the change. Each teammate gets a color-coded rank such as **21 / 173** beside their row. Clicks pass through the numbers.
+
+The left panel returns when there is room. Select **队友楼层** yourself to keep the compact view.
 
 ### Changes in 0.2.26
 
@@ -23,7 +29,7 @@ Win rates, Augments and items update separately while the app is idle. The Data 
 
  [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-Under **Assets**, download the versioned **.exe** and double-click it. You can also [download 0.2.26 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.26/HextechAssistant-0.2.26.exe). **Code → Download ZIP** and **Source code** contain source files only.
+Under **Assets**, download the versioned **.exe** and double-click it. You can also [download 0.2.27 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.27/HextechAssistant-0.2.27.exe). **Code → Download ZIP** and **Source code** contain source files only.
 
 The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**. Windows may ask for administrator approval at launch so the app can read client information and detect the `~` key in game. Check 运行状态 (Status) to see the permissions in use. [Troubleshoot launch errors, update checks and frame drops](docs/guide.en.md#updates-and-troubleshooting)
 
@@ -38,7 +44,7 @@ Each card shows the champion’s win rate and rank in China. Singed has a **50.1
 ## Champion select
 
 - **Top** — The number on each available champion is their win rate rank.
-- **Left** — Compare your team’s picks by win rate and rank. Below the team list, see three suggested Augments per tier and how each compares with its tier average.
+- **Team stats** show win rates, ranks and Augment suggestions by tier on the left, or just ranks next to your teammates.
 - **Right** — Switch builds to preview core Augments, alternatives, item order and strategy.
 
 ![Draven in champion select with bench ranks, team stats and build recommendations](docs/images/champ-select.jpg)

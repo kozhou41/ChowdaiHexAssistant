@@ -147,6 +147,7 @@ _sig(u32.EnumWindows, wt.BOOL, _ENUM, wt.LPARAM)
 _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 _sig(_k32.OpenProcess, wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
 _sig(_k32.CloseHandle, wt.BOOL, wt.HANDLE)
+_sig(_k32.CreateEventW, wt.HANDLE, ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR)
 _sig(_k32.QueryFullProcessImageNameW, wt.BOOL, wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD))
 PROCESS_QUERY_LIMITED_INFORMATION, ERROR_ACCESS_DENIED = 0x1000, 5
 
@@ -593,6 +594,29 @@ def passive_draft_target(target, pid):
     bounds = _owner_bounds(hwnd, 'client')
     if bounds:
         return hwnd, bounds, 'client'
+
+
+class TeamRowsAuto:
+    """Expose the temporary narrow-client fallback, never a saved preference."""
+    name = r'Local\HaidouTeamRowsAuto'
+
+    def __init__(self):
+        self.handle = None
+        self.active = False
+
+    def set(self, active):
+        if active == self.active:
+            return
+        # One best-effort notification per edge, including on access denial.
+        self.active = active
+        try:
+            if active:
+                self.handle = _k32.CreateEventW(None, True, True, self.name)
+            elif self.handle:
+                handle, self.handle = self.handle, None
+                _k32.CloseHandle(handle)
+        except OSError:
+            pass
 
 
 class DraftWindow:
@@ -1227,6 +1251,12 @@ class Panel:
         bounds=_owner_bounds(getattr(self,'target_hwnd',None), getattr(self,'target_kind',None))
         if not bounds:return False
         previous = getattr(self, '_painted_bounds', None)
+        if (previous and getattr(self,'view_kind',None)=='draft'
+                and (bounds[2]-bounds[0],bounds[3]-bounds[1]) != (previous[2]-previous[0],previous[3]-previous[1])):
+            # Never carry a larger rank bitmap or stale buttons across a DPI
+            # change. The owner repaints against the new client on this tick.
+            self.hide()
+            return False
         if previous and (bounds[2]-bounds[0],bounds[3]-bounds[1]) == (previous[2]-previous[0],previous[3]-previous[1]):
             self._painted_bounds = bounds
         self.target_rect=bounds
@@ -1522,6 +1552,8 @@ class Panel:
         if self.preserve_game_cursor:
             self._update_game_cursor()
         self.follow_target(now)
+        if not self.desired:
+            return
         if now - self.last_top >= KEEP_TOP_S:
             self.last_top = now
             # A settled badge or loading row does not need to be promoted

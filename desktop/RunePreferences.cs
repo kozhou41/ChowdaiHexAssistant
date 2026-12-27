@@ -40,11 +40,13 @@ internal sealed partial class LeagueSkin {
         PreviewToggle("ShowGame","GameExample");
         BindSwitch("DraftRank",(s,v)=>s.draftRankEnabled=v);
         BindSwitch("DraftTeam",(s,v)=>s.team=v);
+        Button("TeamLeft").Click+=delegate{ Change(s=>s.draftTeamOnRows=false); };
+        Button("TeamRows").Click+=delegate{ Change(s=>s.draftTeamOnRows=true); };
         BindSwitch("DraftRoutes",(s,v)=>s.routes=v);
         BindSwitch("LoadingStats",(s,v)=>s.loading=v);
         BindSwitch("TabStrip",(s,v)=>s.tab=v);
         BindSwitch("ShopPanel",(s,v)=>s.shop=v);
-        Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=true;s.draftRankFrame=false;s.draftRankFrameWidth=2;}); };
+        Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=true;s.draftRankFrame=false;s.draftRankFrameWidth=2;s.draftTeamOnRows=false;}); };
         Button("ResetGame").Click+=delegate{ Change(s=>{s.tab=s.shop=true;}); };
         Button("ResetChoice").Click+=delegate{ Change(s=>{s.effect="full";s.volume=100;s.recommendationSound=true;s.portraitOnCards=s.hoverBlueEdge=false;}); };
         Button("FxFull").Click+=delegate{ Change(s=>s.effect="full"); };
@@ -110,6 +112,7 @@ internal sealed partial class LeagueSkin {
             VisibleIf(sectionViews[i],group==i);
             SelectTag(sectionLinks[i],layout?i==1:group==i);
         }
+        if(page=="draft") RefreshTeamPosition();
         ordinaryContent.ScrollToTop();
         if(book){
             EnsureLibrary();
@@ -119,6 +122,9 @@ internal sealed partial class LeagueSkin {
     void PopulatePreferences(ShortcutSettings s,bool error) {
         Check("DraftRank").IsChecked=s.draftRankEnabled;
         Check("DraftTeam").IsChecked=s.team; Check("DraftRoutes").IsChecked=s.routes;
+        teamEnabled=s.team;
+        teamRowsPinned=s.draftTeamOnRows;
+        RefreshTeamPosition(true);
         Check("LoadingStats").IsChecked=s.loading; Check("TabStrip").IsChecked=s.tab; Check("ShopPanel").IsChecked=s.shop;
         SelectTag(Button("FxFull"),s.effect=="full");SelectTag(Button("FxOff"),s.effect=="off");SelectTag(Button("FxStatic"),s.effect=="static");
         Volume.Value=s.volume;
@@ -141,6 +147,32 @@ internal sealed partial class LeagueSkin {
     Image Asset(string file,double size) {
         return new Image{Width=size,Height=size,Source=RuneUI.Picture(Path.Combine(Program.Bundle,"dist","assets",file),96),Stretch=Stretch.UniformToFill};
     }
+    bool teamEnabled=true,teamRowsPinned,teamAutoShown;
+    static bool TeamRowsAutomatic() {
+        // Presence only. Release immediately so ending the overlay also ends this indication.
+        System.Threading.EventWaitHandle signal;
+        try {
+            if (!System.Threading.EventWaitHandle.TryOpenExisting(@"Local\HaidouTeamRowsAuto",
+                System.Security.AccessControl.EventWaitHandleRights.Synchronize,out signal)) return false;
+            signal.Dispose();
+            return true;
+        } catch (UnauthorizedAccessException) { return false; }
+          catch (System.IO.IOException) { return false; }
+          catch (System.Threading.WaitHandleCannotBeOpenedException) { return false; }
+    }
+    internal void RefreshTeamPosition(bool force=false) {
+        bool automatic=teamEnabled && !teamRowsPinned && CurrentPage=="draft" && TeamRowsAutomatic();
+        if (!force && automatic==teamAutoShown) return;
+        teamAutoShown=automatic;
+        bool rows=teamRowsPinned || automatic;
+        Element("TeamPosition").IsEnabled=teamEnabled;
+        SelectTag(Button("TeamLeft"),!rows);
+        SelectTag(Button("TeamRows"),rows);
+        Text("TeamPositionHint").Text=!teamEnabled?"开启队友信息后可选择显示位置。":
+            automatic?"左侧空间不足，已自动切换。空间恢复后回到左侧栏。":
+            rows?"在每位队友旁显示英雄胜率位次。":"左侧空间不足时，自动改在队友楼层显示位次。";
+        DraftPreview("TeamExample",teamEnabled,rows?"21 / 173":"无极剑圣     53.5%    第 21 位","#9CDDAA");
+    }
     void RefreshDraftExample(ShortcutSettings s) {
         var row=(StackPanel)Element("TopRankExample");row.Children.Clear();
         foreach(var pair in new[]{new[]{"11","21","#9CDDAA"},new[]{"119","45","#9CDDAA"},new[]{"81","149","#FA9494"}}) {
@@ -150,7 +182,6 @@ internal sealed partial class LeagueSkin {
             if(s.draftRankEnabled)grid.Children.Add(new TextBlock{Text=pair[1],FontSize=13,FontWeight=FontWeights.Bold,Foreground=Brush(pair[2]),Background=Brush("#D9010A13"),VerticalAlignment=VerticalAlignment.Bottom,HorizontalAlignment=HorizontalAlignment.Left,Padding=new Thickness(2,0,2,0)});
             row.Children.Add(grid);
         }
-        DraftPreview("TeamExample",s.team,"无极剑圣     53.5%    第 21 位","#9CDDAA");
         DraftPreview("RoutesExample",s.routes,"高胜率组合    ·    4 枚核心符文","#F0E6D2");
         DraftPreview("LoadingExample",s.loading,"53.5%    第 21 位","#9CDDAA");
     }

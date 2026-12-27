@@ -709,9 +709,20 @@ SOFTWARE.
         </Grid>
         <Border Style="{StaticResource SettingsRule}" Margin="0,4,0,5"/>
         <Grid Height="44">
-         <TextBlock Text="左侧队伍胜率" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
+         <TextBlock Text="队友信息" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>
          <TextBlock x:Name="TeamExample" Margin="257,0,50,0" Style="{StaticResource SettingsCopy}" Visibility="Collapsed" VerticalAlignment="Center"/>
-         <CheckBox x:Name="DraftTeam" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="左侧队伍胜率"/>
+         <CheckBox x:Name="DraftTeam" HorizontalAlignment="Right" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="显示队友信息"/>
+        </Grid>
+        <Grid x:Name="TeamPosition" Margin="0,0,0,6">
+         <Grid.ColumnDefinitions><ColumnDefinition Width="257"/><ColumnDefinition/></Grid.ColumnDefinitions>
+         <TextBlock Text="显示位置" Style="{StaticResource SettingsCopy}" VerticalAlignment="Top" Margin="0,6,0,0"/>
+         <StackPanel Grid.Column="1">
+          <StackPanel Orientation="Horizontal">
+           <Button x:Name="TeamLeft" Content="左侧栏" Style="{StaticResource EffectChoice}" AutomationProperties.Name="队友信息显示在左侧栏"/>
+           <Button x:Name="TeamRows" Content="队友楼层" Style="{StaticResource EffectChoice}" Margin="10,0,0,0" AutomationProperties.Name="位次显示在队友楼层"/>
+          </StackPanel>
+          <TextBlock x:Name="TeamPositionHint" Style="{StaticResource SettingsCopy}" Margin="0,5,0,0"/>
+         </StackPanel>
         </Grid>
         <Grid Height="44">
          <TextBlock Text="右侧套路推荐" Style="{StaticResource SettingsValue}" VerticalAlignment="Center"/>

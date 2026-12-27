@@ -39,6 +39,7 @@ class GamePreferences(NamedTuple):
     draft_rank_enabled: bool = True
     draft_rank_frame: bool = False
     draft_rank_frame_width: int = 2
+    draft_team_on_rows: bool = False
 
 
 def read_game_settings(path):
@@ -57,6 +58,7 @@ def read_game_settings(path):
         card_hover_blue_edge=config.get('card_hover_blue_edge') is True,
         recommendation_sound=config.get('recommendation_sound') is not False,
         draft_team_enabled=config.get('draft_team_enabled') is not False,
+        draft_team_on_rows=config.get('draft_team_on_rows') is True,
         draft_rank_enabled=config.get('draft_rank_enabled') is not False,
         draft_rank_frame=config.get('draft_rank_frame') is True,
         draft_rank_frame_width=width if type(width) is int and 1 <= width <= 5 else 2,

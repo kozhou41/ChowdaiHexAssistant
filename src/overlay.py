@@ -44,7 +44,7 @@ import panel_design
 from panel_design import POPUP_HEIGHT, HEIGHT, STRATEGY_HEIGHT
 from panel_phase_views import draft_page_count
 from live_advisor import ADVICE, STOP
-from win_overlay import (DraftWindow, Panel, choice_visibility_occlusions, find_game,
+from win_overlay import (DraftWindow, TeamRowsAuto, Panel, choice_visibility_occlusions, find_game,
                          foreground, foreground_target, passive_choice_target, _window_pid, pump, _manual_hold)
 from overlay_policy import DisplayPolicy, JsonTail, panel_scale
 from overlay_hotkey import PageHotkey
@@ -339,6 +339,7 @@ class Shower:
     settings = GamePreferences()
     draft_choice = None
     draft_route_ids = ()
+    draft_auto_rows = None
 
     def owner_visible(self):
         return game_visible() if self.frame_target is _UNBOUND else bool(self.frame_target)
@@ -415,6 +416,13 @@ class Shower:
 
     def consume_actions(self,panel):
         actions = panel.take_actions()
+        if (actions and panel.view_kind=='draft' and self.mode=='draft'
+                and ('dismiss' in actions or 'draft-team-open' in actions)):
+            if panel.display_visit != self.visit or not self.draft_event:
+                return
+            self.draft_rail_choice = (self.visit, 'fold' if 'dismiss' in actions else 'open')
+            self.refresh_draft(force=True)
+            return
         if 'dismiss' in actions:
             self.dismissed_views[panel.view_kind]=panel.display_visit
             panel.hide()
@@ -777,6 +785,8 @@ class Shower:
         return {**event,'draftBenchOpen':getattr(self,'draft_bench_open',False)}
 
     def hide_draft(self):
+        if self.draft_auto_rows:
+            self.draft_auto_rows.set(False)
         if self.mode == 'draft' and self.panel is not None and self.panel.desired:
             self.panel.hide()
         self.hide_draft_right()
@@ -896,7 +906,8 @@ class Shower:
         return frames
 
     def refresh_draft(self, *, force=False):
-        from draft_attached import bench_can_attach, bench_leader, render_bench, render_rail
+        from draft_attached import bench_can_attach, bench_leader, render_bench, render_rail, render_team_tab, render_team_ranks
+        from overlay_policy import draft_rail_layout
 
         p = self.panel
         ev = self.draft_event
@@ -928,6 +939,8 @@ class Shower:
 
         if draft.get('initialSelectionPending'):
             note_bench('initial')
+            if self.draft_auto_rows:
+                self.draft_auto_rows.set(False)
             if p.desired:
                 p.hide()
             self.hide_draft_right()
@@ -947,32 +960,59 @@ class Shower:
         bench = tuple(candidates) if rank_enabled or frame_width else ()
         p.target_rect = target[1]
         scale = self.content_scale('draft',ev)
-        rail_width = round(360*scale)
-        safe_rail = (abs(round(720*scale)-height) <= 1
-                     and l-p.mon['left'] >= rail_width
-                     and p.mon['top'] <= t and b <= p.mon['top']+p.mon['height']
-                     and r <= p.mon['left']+p.mon['width'])
+        choice = getattr(self,'draft_rail_choice',None)
+        preference = choice[1] if choice and choice[0]==self.visit else None
+        if not self.settings.draft_team_enabled or self.settings.draft_team_on_rows:
+            slot = 'ranks' if self.settings.draft_team_enabled else 'hidden'
+            anchor = None
+            # A previous visit-local fold must not override a new position choice.
+            self.draft_rail_choice = None
+        else:
+            slot,anchor,scale = draft_rail_layout(p.mon,target[1],scale,preference=='fold')
         self.refresh_draft_right(target,draft)
+        if self.draft_auto_rows:
+            self.draft_auto_rows.set(slot=='ranks' and not self.settings.draft_team_on_rows)
+        self.draft_rail_slot=slot
+        self.draft_rail_scale=scale
         # Hero order comes from the session, never from brightness or OCR.
         frames = self._bench_layout(target,focused,now)[:len(bench)] if bench else ()
         self.draft_frames = frames if len(frames) == len(bench) and bench_can_attach(frames,height) else None
         attached = bool(self.draft_frames)
         # A disabled corner rank must not reappear in the rail on narrow clients.
         fallback = bench if rank_enabled and not attached else ()
-        layout = (bool(fallback),safe_rail,target,scale)
-        if not self.settings.draft_team_enabled:
+        order = tuple(m.get('championId') if isinstance(m,dict) else None
+                      for m in (draft.get('team') or ())) if slot=='ranks' else ()
+        layout = (bool(fallback),slot,anchor,target,scale,order)
+        if slot=='hidden':
             # Keep the bench and route panel attached to the same client.
             if p.desired:
                 p.hide()
             self.draft_layout = None
-        elif force or layout != self.draft_layout or not p.desired:
-            p.inline_anchor = (-rail_width,0) if safe_rail else None
-            from draft_sheet_views import rune_controls
-            displayed=self.draft_rail_event(ev)
-            image=render_rail(displayed,scale,bench_fallback=fallback)
-            controls=rune_controls(scale,bench=bool(fallback))
-            self.paint_panel(p,image,controls)
-            self.draft_layout = layout
+        elif force or layout != self.draft_layout or (not p.desired and not (
+                slot=='ranks' and getattr(p,'inline_anchor',None) is None)):
+            p.inline_anchor = anchor
+            if slot=='ranks':
+                rendered=render_team_ranks(ev,width,height)
+                if rendered is None:
+                    if p.desired:
+                        p.hide()
+                    p.inline_anchor=None
+                    shown=True
+                else:
+                    image,p.inline_anchor=rendered
+                    p.display_visit=self.visit
+                    shown=p.show_image(image,hotspots={})
+            elif slot=='tab':
+                image=render_team_tab(scale)
+                p.display_visit=self.visit
+                shown=p.show_image(image,hotspots={'draft-team-open':(0,0,*image.size)})
+            else:
+                from draft_sheet_views import rune_controls
+                displayed=self.draft_rail_event(ev)
+                image=render_rail(displayed,scale,bench_fallback=fallback)
+                controls=rune_controls(scale,bench=bool(fallback))
+                shown=self.paint_panel(p,image,controls)
+            self.draft_layout = layout if shown else None
         if not attached:
             note_bench('none' if not candidates else 'disabled' if not bench else 'unsafe')
             if self.draft_panel and self.draft_panel.desired:
@@ -1125,13 +1165,36 @@ class Shower:
         if not current.get('selfChampionId'):
             self.hide_draft()
             return False
-        if not self.settings.draft_team_enabled:
-            if p.desired:
+        slot=getattr(self,'draft_rail_slot',None)
+        if not self.settings.draft_team_enabled or slot in ('tab','hidden'):
+            if p.desired and (not self.settings.draft_team_enabled or slot=='hidden'):
                 p.hide()
+            # A collapsed tab is a control only. Never upload a full rail into it.
             self.draft_event = {**old, 'draft': current, 'heroId': state.get('heroId')}
+            if hero_changed and slot=='tab':
+                self.draft_event.update(build_strategy_event(state),draft=current,pageIndex=0)
             if p.target_rect:
                 self.refresh_draft_right((p.target_hwnd,p.target_rect,'client'),current)
-            return bool((self.draft_panel and self.draft_panel.visible)
+            return bool((slot=='tab' and p.visible) or (self.draft_panel and self.draft_panel.visible)
+                        or (self.draft_right and self.draft_right.visible))
+        if slot=='ranks':
+            from draft_attached import render_team_ranks
+            ev = {**old,'draft':current,'heroId':state.get('heroId')}
+            if hero_changed:
+                ev.update(build_strategy_event(state),draft=current,pageIndex=0)
+            self.draft_event=ev
+            if p.target_rect:
+                l,t,r,b=p.target_rect
+                updated=render_team_ranks(ev,r-l,b-t)
+                if updated and p.visible and p.backgrounded and updated[1]==p.inline_anchor:
+                    if not p.update_retained_image(updated[0]):
+                        p.hide()
+                elif p.backgrounded or not updated:
+                    # A changed shape cannot be repainted into a retained HWND.
+                    p.hide()
+                self.refresh_draft_right((p.target_hwnd,p.target_rect,'client'),current)
+            self.draft_layout=None
+            return bool(p.visible or (self.draft_panel and self.draft_panel.visible)
                         or (self.draft_right and self.draft_right.visible))
         if not p.visible:
             return bool(self.draft_panel and self.draft_panel.visible)
@@ -1142,7 +1205,7 @@ class Shower:
         else:
             ev = dict(old)
         ev['draft'] = current
-        scale = self.content_scale('draft',ev)
+        scale = getattr(self,'draft_rail_scale',None) or self.content_scale('draft',ev)
         bench = current.get('bench') or ()
         if not self.settings.draft_rank_enabled or (self.draft_panel and self.draft_panel.visible):
             bench = ()
@@ -1595,6 +1658,7 @@ def main():
     status_badge = GameStatusBadge()
     game_window = ScanWindow(find_game, _window_pid, passive_choice_target)
     draft_window = DraftWindow()
+    sh.draft_auto_rows = TeamRowsAuto()
     settings = sh.settings
     next_settings_check = 0
     previous_page = PageHotkey(-1)
@@ -1874,6 +1938,7 @@ def main():
                 p = sh.panel_for()
             if focused and not tab_down:
                 paging = (sh.mode == 'draft' and settings.draft_team_enabled
+                          and getattr(sh,'draft_rail_slot',None) not in ('hidden','tab','ranks')
                           and draft_page_count(policy.state.get('draft') or {}) > 1)
                 previous_page.sync(paging,p.hwnd)
                 next_page.sync(paging,p.hwnd)

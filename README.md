@@ -6,7 +6,13 @@
 
 **[下载 Windows 版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [使用说明](docs/guide.md) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-**从 0.1.94 升级**　看到「下载新版 0.2.26」后，点击进入 GitHub，在 Assets 中下载新版 EXE。先保存正在编辑的内容，直接打开新版即可，无需手动退出或卸载旧版。同一 Windows 账户下已保存的设置、自建套路和启动联动选择会沿用。
+**从 0.1.94 升级**　看到「下载新版 0.2.27」后，点击进入 GitHub，在 Assets 中下载新版 EXE。先保存正在编辑的内容，直接打开新版即可，无需手动退出或卸载旧版。同一 Windows 账户下已保存的设置、自建套路和启动联动选择会沿用。
+
+### 0.2.27 选人时，队友信息放在哪？
+
+在「助手设置 → 选人与加载 → 队友信息」选择显示位置。默认用**左侧栏**。左侧放不下完整卡片时，助手会自动选中**队友楼层**，沿弧线显示每位英雄的彩色位次，例如 **21 / 173**。数字不接收点击，换人按钮仍可使用。
+
+设置页会提示这次自动切换。空间恢复后自动回到左侧栏。手动选中「队友楼层」可固定显示位置。
 
 ### 0.2.26 更新了什么
 
@@ -23,7 +29,7 @@
 
 [数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-在下载页的 **Assets** 里下载带版本号的 **.exe**，双击运行。也可以[直接下载 0.2.26](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.26/HextechAssistant-0.2.26.exe)。**Code → Download ZIP** 和 **Source code** 是源码包，里面没有可运行的 EXE。
+在下载页的 **Assets** 里下载带版本号的 **.exe**，双击运行。也可以[直接下载 0.2.27](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.27/HextechAssistant-0.2.27.exe)。**Code → Download ZIP** 和 **Source code** 是源码包，里面没有可运行的 EXE。
 
 首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。启动时 Windows 可能请求管理员授权，供助手读取客户端信息和检测游戏内的 `~` 键。可在「运行状态」查看实际权限。[启动报错、更新失败或掉帧怎么排查](docs/guide.md#更新与排查)
 
@@ -38,7 +44,7 @@
 ## 选人
 
 - **顶部**的数字是备选英雄的胜率排名。
-- **左侧**列出队友所选英雄的胜率和排名，左下分棱彩、金色、银色三档，各列出当前英雄的三枚推荐符文和同档胜率差。
+- **队友信息**可在左侧栏查看胜率、位次和分档符文，也可在队友楼层只看位次。
 - **右侧**可以换套路，提前看核心符文、备选符文、出装顺序和打法。
 
 ![德莱文选人页，顶部备选栏、左侧队伍数据和右侧居家办公流](docs/images/champ-select.jpg)

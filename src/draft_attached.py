@@ -130,6 +130,67 @@ def _bench_fallback(c, bench):
         c.text(x+155,y+3,stats.get('rank') or '—',14,color or ui.BRASS,True,right=True,numeric=True)
 
 
+def render_team_ranks(event, width, height):
+    """A single sparse, click-through layer. No screenshots or extra polls."""
+    from draft_sheet_views import team_rank_edges
+    team = (event.get('draft') or {}).get('team') or ()
+    scale = min(width/1226, height/692)
+    edges = team_rank_edges(width,height)
+    if not edges or not team:
+        return None
+    face = ui.font(max(12,round(23*scale)),True,True)
+    sub = ui.font(max(9,round(14*scale)),True,True)
+    outline = max(1,round(1.25*scale))
+    pad = max(1,round(2*scale))
+    marks = []
+    for member,(right,center) in zip(team,edges):
+        identifier = member.get('championId') if isinstance(member,dict) else None
+        if type(identifier) is not int or identifier<=0:
+            continue
+        stats = hero_stats(identifier)
+        color = rank_ink(stats)
+        if not color:
+            continue
+        # Align visible ink, not font boxes. Slash and denominator share
+        # a baseline with the colored rank, with the denominator trailing.
+        texts = [(face,str(stats['rank']),color),(sub,'/'+str(stats['total']),ui.IVORY)]
+        boxes = [font.getbbox(label,anchor='ls') for font,label,_ in texts]
+        baseline = center-round((min(q[1] for q in boxes)+max(q[3] for q in boxes))/2)
+        end = right-outline
+        for (font,label,ink),box in reversed(list(zip(texts,boxes))):
+            x = end-box[2]
+            marks.append((x,baseline,font,label,ink,(x+box[0],baseline+box[1],end,baseline+box[3])))
+            end = x+box[0]-pad
+    if not marks:
+        return None
+    # A stable transparent window keeps background updates valid when a
+    # one-digit rank becomes three digits, or a previously empty slot fills.
+    left = round(128*scale)
+    right = max(edge[0] for edge in edges)
+    extra = max(12,round(16*scale))
+    top = max(0,edges[0][1]-extra)
+    bottom = min(height,edges[-1][1]+extra)
+    if right<=left or bottom<=top or any(
+            x0-outline<left or y0-outline<top or x1+outline>right or y1+outline>bottom
+            for *_,(x0,y0,x1,y1) in marks):
+        return None
+    layer = Image.new('RGBA',(right-left,bottom-top))
+    draw = ImageDraw.Draw(layer)
+    for x,y,font,label,ink,_ in marks:
+        draw.text((x-left,y-top),label,font=font,fill=ink,anchor='ls',
+                  stroke_width=outline,stroke_fill='#01070d')
+    return layer,(left,top)
+
+
+def render_team_tab(scale):
+    """Small, reversible control for clients with no usable outer gutter."""
+    c = _DraftRail(88, 28, scale, frame=False)
+    c.rect((0, 0, 87, 27), fill='#09141b', outline=ui.BRASS, radius=3)
+    c.text(9, 5, '队伍胜率', 14, ui.IVORY, True)
+    c.text(71, 3, '›', 16, ui.BRASS, True)
+    return c.image
+
+
 def render_rail(event, scale, *, bench_fallback=(), rune_layout='columns'):
     from draft_sheet_views import draw_runes
     c = _DraftRail(WIDTH, HEIGHT, scale)

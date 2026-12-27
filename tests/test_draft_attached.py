@@ -556,12 +556,15 @@ class DraftAttachedTests(unittest.TestCase):
             dock.draft_panel.hide.assert_not_called()
             target.return_value=(8,(8,0,1535,861),'client')
             dock.refresh_draft(force=True)
-            self.assertIsNone(dock.panel.inline_anchor)
+            self.assertEqual(dock.draft_rail_slot,'ranks')
+            self.assertIsNone(dock.panel.inline_anchor)  # team is empty, no stale data to show
             self.assertEqual(dock.draft_frames,frames)
             grab.assert_called_once()
             target.return_value=(8,(8,0,1535,1000),'client')
             dock.refresh_draft(force=True)
-            self.assertEqual(rail.call_args.kwargs['bench_fallback'],(12,40))
+            self.assertEqual(dock.draft_rail_slot,'ranks')
+            self.assertFalse(dock.draft_frames)
+            self.assertEqual(rail.call_args.kwargs['bench_fallback'],())
 
 
 if __name__ == '__main__':

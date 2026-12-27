@@ -20,6 +20,21 @@ def panel_scale(mon, rect=None, kind='game', height=342, design_width=430, view=
     return max(.5, min(mon['height']/1080, available/design_width, vertical/height))
 
 
+def draft_rail_layout(mon, rect, scale, folded=False):
+    """Fit the complete dock outside the client or use noninteractive ranks."""
+    l,t,r,b = rect
+    top,left = mon['top'],mon['left']
+    # Use the renderer's true limits, especially for narrow clients.
+    scale = max(.45, min(4.,scale))
+    width,height = round(360*scale),round(720*scale)
+    if width<=l-left<=mon['width'] and height<=mon['height']:
+        dy = max(top,min(t,top+mon['height']-height))-t
+        if folded:
+            return 'tab',(-round(88*scale),dy),scale
+        return 'left',(-width,dy),scale
+    return 'ranks',None,scale
+
+
 def panel_position(mon, rect, kind, width, height, view=None):
     left, top = mon['left'], mon['top']
     right, bottom = left+mon['width'], top+mon['height']
@@ -27,8 +42,6 @@ def panel_position(mon, rect, kind, width, height, view=None):
     gap = max(8, round((r-l)*.014))
     if kind == 'client' and l-left >= width:
         x = l-width
-    elif kind == 'client' and view == 'draft':
-        x = l
     elif kind == 'client' and right-r >= width:
         x = r
     elif kind=='game' and view=='loading':
