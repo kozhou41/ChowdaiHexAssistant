@@ -13,6 +13,57 @@ import live_advisor as advisor
 
 
 class AdvisorMemoryTests(unittest.TestCase):
+    def test_live_tail_waits_for_utf8_and_newline_then_recovers_from_bad_rows(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(advisor, 'STOP', Path(folder)/'STOP'):
+            log = Path(folder)/'slots.jsonl'
+            log.write_bytes(b'{"history":true}\n')
+            rows = advisor.detector_rows(log, False)
+            self.assertIsNone(next(rows))
+            obs = dict(event='choice_observation', state='OPEN', t=1, gt=10,
+                       visible_slots=[['珠光护手'], [], []])
+            data = json.dumps(obs, ensure_ascii=False).encode()
+            cut = data.index('珠'.encode()) + 1
+            with log.open('ab') as f:
+                f.write(data[:cut])
+            self.assertIsNone(next(rows))
+            with log.open('ab') as f:
+                f.write(data[cut:])
+            self.assertIsNone(next(rows))
+            with log.open('ab') as f:
+                f.write(b'\r\n?\n\xff\n[]\n{"event":"game_ready"}\n')
+                f.write(json.dumps(dict(obs, visible_slots=[1,2,3])).encode() + b'\n')
+                f.write(b'{"event":"game_end"}\n')
+            self.assertEqual(next(rows), obs)
+            self.assertEqual(next(rows), {'event':'game_end'})
+            self.assertIsNone(next(rows))
+            advisor.STOP.touch()
+            with self.assertRaises(StopIteration):
+                next(rows)
+
+    def test_live_tail_truncation_replacement_and_replay_batches(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(advisor, 'STOP', Path(folder)/'STOP'):
+            log = Path(folder)/'slots.jsonl'
+            rows = advisor.detector_rows(log, False)
+            self.assertIsNone(next(rows))
+            log.write_bytes(b'{"row":1}\n{"row":')
+            self.assertEqual(next(rows), {'row':1})
+            self.assertIsNone(next(rows))
+            log.write_bytes(b'')
+            self.assertIsNone(next(rows))
+            log.write_bytes(b'{"row":2}\n')
+            self.assertEqual(next(rows), {'row':2})
+            new = log.with_suffix('.new')
+            new.write_bytes(b'{"row":3}\n')
+            new.replace(log)
+            self.assertEqual(next(rows), {'row':3})
+            log.write_bytes(b'{"row":4}\n{"row":5}\n')
+            self.assertEqual(next(rows), {'row':4})
+            self.assertEqual(next(rows), {'row':5})
+            self.assertIsNone(next(rows))
+            records = [{'row':i} for i in range(150)]
+            log.write_bytes(b''.join(json.dumps(x).encode()+b'\n' for x in records) + b'{"row":')
+            self.assertEqual(list(advisor.detector_rows(log, True)), records)
+
     def test_no_other_players_or_event_history_in_advisor_payload(self):
         spell = {'D':{'rawDisplayName':'GeneratedTip_Spell_Augment_Demo_DisplayName'}}
         live = {'activePlayer':{'riotId':'A', 'abilities':{'unused':0}},

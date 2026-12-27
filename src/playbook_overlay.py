@@ -92,6 +92,13 @@ def preferences(path):
     return overlay_preferences(path)[0]
 
 
+def live_panel_state(state):
+    # The log/draft can establish a phase, never a live player's equipment.
+    return (state.get('source') == 'lcu2999' and state.get('gameMode') == 'KIWI'
+            and state.get('state') in ('in_game', 'death')
+            and type(state.get('heroId')) is int and state['heroId'] > 0)
+
+
 def guide_scene(mode, tab, state, fresh, game_target, suppressed):
     if not game_target or suppressed or not fresh or state.get('gameMode') != 'KIWI':
         return None
@@ -139,7 +146,7 @@ def _possible_marker(strip, box):
 
 def scoreboard_visible(get_capture, rect):
     """Check both gold rails, the dark band and the downward centre marker."""
-    if rect[3]-rect[1] < 600 or rect[2]-rect[0] < 800:
+    if tab_banner_area(rect[2]-rect[0], rect[3]-rect[1]) is None:
         return False
     box = scoreboard_box(rect)
     try:
@@ -193,13 +200,24 @@ class ScoreboardProbe:
         return visible
 
 
-def wait_tab_edge(delay, key_state, down, *, book_down=None, check_tab=True):
-    """Wake for Tab or the manual without making the full renderer run at 100 Hz."""
+def wait_tab_edge(delay, key_state, down, *, book_down=None, check_tab=True, active=None):
+    """Return False on focus loss, 'book_released' on key-up, else wake normally."""
     deadline = time.monotonic() + delay
     while (left := deadline - time.monotonic()) > 0:
-        if check_tab and bool(key_state(0x09) & 0x8000) != down:
-            return
+        # A lost foreground must abort the wait before either global key read.
+        if active is not None and not active():
+            return False
+        changed = check_tab and bool(key_state(0x09) & 0x8000) != down
+        if changed:
+            if not book_down:
+                return
+            # Tab can change on the same sample as a release. Check only
+            # a previously held book key, and only while still in game.
+            if active is not None and not active():
+                return False
         if book_down is not None and bool(key_state(BOOK_KEY) & 0x8000) != book_down:
+            return 'book_released' if book_down else None
+        if changed:
             return
         time.sleep(min(.010, left))
 
@@ -244,7 +262,9 @@ def frame_for(scene, size, frames=()):
         columns = tuple((left-x, card_width) for left,_,card_width,_ in frames)
         return 'pick-strip', x, 0, width, limit, columns
     if scene == 'book':
-        width = min(round(1520*h/1080), round(w * .94))
+        # Keep the manual centered and proportional across resolutions. Only
+        # narrow viewports need the side cap. Tab, shop and pick size separately.
+        width = min(round(1440*h/1080), round(w * .89))
         return 'rail', (w-width)//2, round(.07*h), width, round(.86*h), ()
     if scene != 'tab':
         return None
@@ -288,8 +308,10 @@ def _pick_samples(owner, get_capture, x, width, frames):
 class PlaybookHUD:
     settings = GamePreferences()
 
-    def __init__(self, log, *, insights=()):
+    def __init__(self, log, *, insights=(), source_log=None):
         self.log = log
+        self._source_log = source_log
+        self._shown_source = None
         self._insights = insights
         self._route_revision = None
         self.panel = None
@@ -463,7 +485,10 @@ class PlaybookHUD:
             anchor=tooltip=None
         probe=(target,anchor)
         # Require two positive observations. A miss immediately withdraws.
-        self.shop_anchor=anchor if self.probe==probe else None
+        confirmed = anchor if self.probe == probe else None
+        if self._source_log is not None and confirmed is not None and self.shop_anchor is None:
+            self._source_log(f'商店右栏已定位 触发=画面二次确认 时间={time.time():.3f}')
+        self.shop_anchor=confirmed
         self.shop_tooltip=tooltip
         self.probe=probe
         self.next_probe=now+(.032 if anchor else .22)
@@ -481,6 +506,7 @@ class PlaybookHUD:
                 self._take_book_actions()
             self.panel.hide()
         self.context = self.signature = None
+        self._shown_source = None
         self._shop_regions = {}
         self._shop_over = None
         self.drawer=None
@@ -546,6 +572,22 @@ class PlaybookHUD:
             self.last_inside = now
             return True
         return False
+
+    def _record_source(self, scene, state, visit):
+        # Only after a visible commit. Ignore repaints, paging and ordinary
+        # heartbeats. Never log player identifiers, item IDs or raw API data.
+        if self._source_log is None:
+            return
+        bag = self.progress.inventory
+        key = (scene, visit, state.get('heroId'), bag)
+        if key == self._shown_source:
+            return
+        self._shown_source = key
+        status = '缺失或无效' if bag is None else ('空' if not bag else '有效')
+        at = state.get('wall')
+        stamp = f'{at:.3f}' if type(at) in (float, int) else '未知'
+        self._source_log(f'面板取数 场景={scene} 状态源=2999 状态时间={stamp} '
+                         f'英雄={state["heroId"]} 装备={status} 推荐=本地 提交时间={time.time():.3f}')
 
     def show(self, owner, scene, state, shortcuts, key_state, frames=(), *, visit=0,
              offer=None, observed=(), interactive=True, get_capture=None, tab_active=None):
@@ -789,5 +831,7 @@ class PlaybookHUD:
             self.hover_rect=spots.hover_rect
             self.detail_pages=spots.detail_pages
             self.signature = signature
+            if panel.visible and live_panel_state(state):
+                self._record_source(scene, state, visit)
             return panel.visible
         return False

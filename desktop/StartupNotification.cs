@@ -13,7 +13,8 @@ internal sealed class StartupNotification : Form {
     internal static bool IsShowing { get { return current != null; } }
     readonly Action openRelease;
     readonly Timer timer = new Timer { Interval = DisplayMs };
-    readonly string heading, message;
+    readonly string heading;
+    string message;
     readonly Image icon;
     readonly float scale;
     readonly Font titleFont, bodyFont;
@@ -33,9 +34,14 @@ internal sealed class StartupNotification : Form {
         openRelease = visit;
         if (available != null) {
             heading = AppName + " " + available + " 已发布";
-            message = "点击前往 GitHub 下载新版";
+            message = "正在自动下载，完成后将重启助手";
             timer.Interval = ReleaseDisplayMs;
             Cursor = Cursors.Hand;
+        } else if (visit!=null) {
+            heading=AppName+" 已恢复原版本";
+            message="新版未能启动，可稍后重新检查更新。";
+            timer.Interval=ReleaseDisplayMs;
+            Cursor=Cursors.Hand;
         } else {
             heading = ending ? AppName : (automatic ? "海斗小抄已随联盟启动" : "海斗小抄已启动");
             message = ending ? ClosingText : "进入选人后，自动显示英雄胜率和符文推荐。";
@@ -99,8 +105,17 @@ internal sealed class StartupNotification : Form {
     internal static void Notify(Form host, bool ending, bool automatic) {
         ShowNotice(host, ending, automatic, null, null);
     }
+    internal static void NotifyRollback(Form host, Action visit) {
+        ShowNotice(host,false,false,null,visit);
+    }
     internal static void NotifyRelease(Form host, Version available, Action visit) {
         ShowNotice(host, false, false, available, visit);
+    }
+    internal static void UpdateRelease(string text) {
+        if (current==null || current.openRelease==null || current.IsDisposed || current.message==text) return;
+        current.message=text;
+        current.AccessibleDescription=text;
+        current.Invalidate();
     }
     internal static void HideRelease() {
         if (current != null && current.openRelease != null) current.Close();

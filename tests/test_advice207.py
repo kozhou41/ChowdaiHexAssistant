@@ -1,0 +1,171 @@
+"""Offline advisor wake-up, shutdown, and hero lookup contract."""
+import ast
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import live_advisor
+import live_feed
+from event_journal import DetectorJournal
+
+
+WATCH = Path(live_feed.__file__).with_name('watch_slots.py')
+
+
+def detector_log(path, signal):
+    tree = ast.parse(WATCH.read_text('utf8'))
+    log = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'log')
+    scope = dict(advice_signal=signal, OUT=str(path), json=json, slot_journal=DetectorJournal(path, Mock()))
+    exec(compile(ast.Module(body=[log], type_ignores=[]), str(WATCH), 'exec'), scope)
+    return scope['log']
+
+
+class Advice207(unittest.TestCase):
+    def test_complete_records_before_notify(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'rows'
+            signal = Mock()
+            actual = []
+            def check():
+                data = path.read_bytes()
+                self.assertTrue(data.endswith(b'\n'))
+                actual.append(json.loads(data.splitlines()[-1])['event'])
+            signal.notify.side_effect = check
+            publish = detector_log(path, signal)
+            required = ['game_ready', 'choice_observation', 'headliner', 'game_end']
+            for event in required:
+                publish(dict(event=event, caption='英雄'))
+                publish(dict(t=4, m='idle'))
+                publish(dict(t=5, page_visible=True))
+            publish(dict(event='stopped'))
+            self.assertEqual(actual, required)
+
+    def test_real_auto_reset_isolation_and_release(self):
+        # No live channel or window. Use two handles and a separate session.
+        if os.name != 'nt':
+            with patch.object(live_feed.time, 'sleep') as sleep:
+                live_feed.OfferSignal().wait(.1)
+                sleep.assert_called_once_with(.1)
+            return
+        with patch.dict(os.environ, {live_feed.ENV: os.urandom(16).hex()}), \
+                closing(live_feed.OfferSignal()) as sender, closing(live_feed.OfferSignal()) as reader:
+            with patch.dict(os.environ, {live_feed.ENV: os.urandom(16).hex()}), \
+                    closing(live_feed.OfferSignal()) as unrelated:
+                self.assertTrue(sender.handle and reader.handle and unrelated.handle)
+                self.assertNotEqual(reader.handle, sender.handle)
+                api = reader.api
+                for _ in range(3):
+                    sender.notify()
+                self.assertEqual(api.WaitForSingleObject(unrelated.handle, 0), api.WAIT_TIMEOUT)
+                self.assertEqual(api.WaitForSingleObject(reader.handle, 0), api.WAIT_OBJECT_0)
+                self.assertEqual(api.WaitForSingleObject(reader.handle, 0), api.WAIT_TIMEOUT)
+                sender.notify()
+                reader.wait(.025)
+                self.assertEqual(api.WaitForSingleObject(reader.handle, 0), api.WAIT_TIMEOUT)
+        for item in (sender, reader, unrelated):
+            item.close()
+            item.notify()
+            self.assertIsNone(item.handle)
+
+    def test_heartbeat_fallback_unavailable_and_replay(self):
+        with patch.object(live_feed.time, 'sleep') as sleep:
+            for token, enabled in [('', True), ('a'*32, False), ('bad', True)]:
+                with patch.dict(os.environ, {live_feed.ENV: token}):
+                    signal = live_feed.OfferSignal(enabled=enabled)
+                    self.assertIsNone(signal.handle)
+                    signal.notify()
+                    signal.wait(.025)
+                    sleep.assert_called_with(.025)
+                    signal.wait(.1)
+                    sleep.assert_called_with(.1)
+            self.assertEqual(sleep.call_count, 6)
+
+    def test_broken_wait_or_send_does_not_break_reader(self):
+        for op in ['wait','notify']:
+            signal = live_feed.OfferSignal(enabled=False)
+            signal.api, signal.handle = Mock(), 42
+            signal.api.WaitForSingleObject.side_effect = OSError()
+            signal.api.SetEvent.side_effect = OSError()
+            with patch.object(live_feed.time, 'sleep') as sleep:
+                if op == 'notify':
+                    signal.notify()
+                signal.wait(.025)
+                sleep.assert_called_once_with(.025)
+                signal.close()
+                signal.api.CloseHandle.assert_called_once_with(42)
+                self.assertIsNone(signal.handle)
+
+    def test_coalescing_does_not_drop_rows_across_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'rows'
+            with patch.object(live_advisor, 'STOP', str(path.with_name('STOP'))):
+                publish = detector_log(path, Mock())
+                publish(dict(event='game_end', seq=-1))
+                rows = live_advisor.detector_rows(str(path), False)
+                self.assertIsNone(next(rows))
+                for i in range(130):
+                    publish(dict(event='game_ready', t=i, seq=i))
+                self.assertEqual([next(rows)['seq'] for _ in range(130)], list(range(130)))
+                self.assertIsNone(next(rows))
+                Path(live_advisor.STOP).touch()
+                self.assertIsNone(next(rows, None))
+
+    def test_managed_worker_obeys_stop_beyond_twelve_hours(self):
+        tree = ast.parse(WATCH.read_text('utf8'))
+        end = next(n.value for n in tree.body if isinstance(n, ast.Assign) and
+                   getattr(n.targets[0], 'id', None) == 'END')
+        condition = next(n.test for n in ast.walk(tree) if isinstance(n, ast.While)
+                         and any(getattr(m, 'id', None) == 'END' for m in ast.walk(n.test)))
+        for managed in (True, False):
+            scope = dict(time=Mock(), live_feed=Mock(), os=Mock(), STOP='only-in-test')
+            scope['live_feed'].managed.return_value = managed
+            scope['time'].monotonic.return_value = 100
+            scope['os'].path.exists.return_value = False
+            scope['END'] = eval(compile(ast.Expression(end), str(WATCH), 'eval'), scope)
+            test = compile(ast.Expression(condition), str(WATCH), 'eval')
+            self.assertTrue(eval(test, scope))
+            scope['time'].monotonic.return_value += 13*3600
+            self.assertEqual(eval(test, scope), managed)
+            scope['os'].path.exists.return_value = True
+            self.assertFalse(eval(test, scope))
+
+    def test_supervisor_closes_its_files_and_shares_session(self):
+        import start
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            opened, tokens = [], []
+            def spawn(cmd, **opts):
+                stream = opts['stdout']
+                self.assertFalse(stream.closed)
+                self.assertIs(stream, opts['stderr'])
+                self.assertTrue(all(f.closed for f in opened))
+                opened.append(stream)
+                tokens.append((opts['env'] or {}).get(live_feed.ENV))
+                self.assertEqual(opts['creationflags'], start.CREATE_NO_WINDOW)
+                return Mock(pid=1000+len(opened))
+            def finish(_):
+                (path/'STOP').touch()
+            with patch.multiple(start, OUT=temp, LOCK=str(path/'pid'), STOP=str(path/'STOP'),
+                                write_health=Mock(), log=Mock()), \
+                    patch.object(start.subprocess, 'Popen', spawn), patch.object(start.time, 'sleep', finish):
+                self.assertEqual(start._run(), 0)
+            self.assertEqual(len(opened), 4)
+            self.assertTrue(all(f.closed for f in opened))
+            self.assertEqual(tokens, [tokens[0], tokens[0], None, tokens[0]])
+            self.assertRegex(tokens[0], '^[a-f0-9]{32}$')
+
+    def test_alias_precedence_and_first_source_match(self):
+        heroes = [dict(id=1, name='乙', alias='Beta'), dict(id=2, name='甲', alias='Alpha'),
+                  dict(id=3, name='乙', alias='alpha')]
+        index = live_advisor._hero_lookup(heroes)
+        for alias, name, result in [('game_aLpHa','乙',(2,'甲')), ('','乙',(1,'乙')),
+                                    (None,'丙',(None,'丙')), ('',None,(None,None))]:
+            row = dict(riotId='local', rawChampionName=alias, championName=name)
+            data = dict(activePlayer={'riotId':'local'}, allPlayers=[row])
+            self.assertEqual(live_advisor.hero_from_live(data, heroes), result)
+            self.assertEqual(live_advisor.hero_from_live(data, index, indexed=True), result)

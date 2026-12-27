@@ -79,12 +79,24 @@ def font_file(path,size):
     except OSError:return ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',max(9,size))
 
 
+@lru_cache(maxsize=12)
+def _native_font_path(path):
+    # Bundled font files are immutable for the lifetime of this runtime.
+    # Never cache a miss during startup or after switching asset roots.
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return path
+
+
 def font(size,bold=False,numeric=False,text=''):
     if numeric or not re.search(r'[^\x00-\xff]',text):
         native=Path(os.environ.get('LOL_NATIVE_FONT_ROOT',str(asset_root()/'font')))
         name=('BeaufortforLOL-Bold.ttf' if bold else 'BeaufortforLOL-Regular.ttf') if numeric else ('Spiegel_TT_Bold.ttf' if bold else 'Spiegel_TT_Regular.ttf')
-        if (native/name).is_file():return font_file(native/name,size)
-        return font_file(asset_root()/'font'/f'HankenGrotesk-{600 if bold else 400}.woff2',size)
+        try:
+            path = _native_font_path(native/name)
+        except FileNotFoundError:
+            path = asset_root()/'font'/f'HankenGrotesk-{600 if bold else 400}.woff2'
+        return font_file(path,size)
     return font_file('C:/Windows/Fonts/msyhbd.ttc' if bold else 'C:/Windows/Fonts/msyh.ttc',size)
 
 
@@ -137,14 +149,16 @@ def splash(identifier,width,height):
 
 
 class Canvas:
-    def __init__(self,width,height,scale):
+    def __init__(self,width,height,scale,*,frame=True):
         self.w,self.h=width,height
         self.scale=max(.45,min(float(scale),4))
         self.image=Image.new('RGBA',(self.s(width),self.s(height)),(0,0,0,0))
         self.draw=ImageDraw.Draw(self.image)
+        self.bounds=[]
+        if not frame:
+            return
         self.draw.polygon(self.corners((0,0,width-1,height-1),10),fill=INK,outline=BRASS,width=max(1,self.s(1)))
         self.draw.polygon(self.corners((3,3,width-4,height-4),8),outline=RULE,width=max(1,self.s(1)))
-        self.bounds=[]
 
     def s(self,x):return round(x*self.scale)
 
@@ -219,9 +233,13 @@ class Canvas:
             self.draw.line((self.s(x+size*.32),self.s(y+size*.5),self.s(x+size*.68),self.s(y+size*.5)),fill=MUTED,width=max(1,self.s(1)))
 
     def finish(self):
-        # Reapply an outer mask so splash imagery retains transparent corners.
-        mask=Image.new('L',self.image.size);ImageDraw.Draw(mask).polygon(self.corners((0,0,self.w-1,self.h-1),10),fill=255)
-        self.image.putalpha(Image.composite(self.image.getchannel('A'),Image.new('L',self.image.size),mask))
+        # Clear just the outside of the cut corners, preserving every interior
+        # alpha value. No second full blank plane or composite copy is needed.
+        outside=Image.new('L',self.image.size,255)
+        ImageDraw.Draw(outside).polygon(self.corners((0,0,self.w-1,self.h-1),10),fill=0)
+        alpha=self.image.getchannel('A')
+        alpha.paste(0,mask=outside)
+        self.image.putalpha(alpha)
         CAPTURE_METRICS.append({'size':[self.w,self.h],'bounds':self.bounds})
         if len(CAPTURE_METRICS)>24:del CAPTURE_METRICS[:-24]
         return self.image

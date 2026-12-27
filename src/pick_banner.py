@@ -221,9 +221,9 @@ def deal_span(count):
     return (1432, 220) if count == 3 else (1800, 238)
 
 
-@lru_cache(maxsize=8)
-def _veil_layers(count, paint):
-    """Cache geometry and the non-capture fallback only. Coordinates are at 1080p."""
+@lru_cache(maxsize=2)
+def _veil_geometry(count):
+    """Share the read-only 1080p masks across all paints of the same width."""
     width, _ = deal_span(count)
     y, x = np.ogrid[PICK_BOTTOM-PICK_BODY:PICK_BOTTOM, :width]
     half = 554 if count == 3 else 738
@@ -233,17 +233,6 @@ def _veil_layers(count, paint):
     rim = np.interp(y, [84, 139, PICK_BOTTOM], [0, .25, .68])
     mix = Image.fromarray(np.rint(rim * 255).astype('uint8')).resize(mask.size)
 
-    # A quiet colour wash remains available if a capture is unsafe or unavailable.
-    colors = np.array([(51, 66, 83), (16, 32, 45), (46, 57, 78)])
-    glow = {'gold': (144, 103, 66), 'silver': (72, 127, 143),
-            'prismatic': (103, 91, 145), 'neutral': (67, 100, 115)}[paint]
-    dx = (x - width/2 + (184 if count == 3 else 0)) % 368 - 184
-    light = np.maximum(0, 1 - np.hypot(dx, y-217) / 147)
-    fallback = np.empty((PICK_BODY, width, 3), dtype='uint8')
-    for i, tint in enumerate(glow):
-        base = np.interp(y, [62, 135, PICK_BOTTOM], colors[:, i])
-        fallback[:, :, i] = base + (tint-base) * light
-
     # Darken the type independently of the feathered edges and the scene colour.
     u = np.minimum(x, width-1-x) * 100 / (width-1)
     alpha = np.interp(u, [0, 6, 18, 30, 39, 46, 50], [0, .45, .62, .60, .50, .43, .40])
@@ -251,20 +240,45 @@ def _veil_layers(count, paint):
     axis = np.exp(-((x-width/2)/95)**4 - ((y-139)/40)**4)
     wash += (.70 - wash) * axis
     wash = Image.fromarray(np.rint(wash * 255).astype('uint8'))
-    border = _make_ground(width, paint, PICK_BODY).resize(mask.size, Image.Resampling.BOX)
-    return mask, mix, Image.fromarray(fallback), wash, border
+    return mask, mix, wash
 
 
-def _reflected_light(samples, mix, fallback):
+@lru_cache(maxsize=4)
+def _veil_fallback(paint):
+    # Both 1432- and 1800-wide deals start at the same phase modulo 368.
+    # Cache one period and paint it only if the two scene strips are unavailable.
+    width = 368
+    y, x = np.ogrid[PICK_BOTTOM-PICK_BODY:PICK_BOTTOM, :width]
+    # A quiet colour wash remains available if a capture is unsafe or unavailable.
+    colors = np.array([(51, 66, 83), (16, 32, 45), (46, 57, 78)])
+    glow = {'gold': (144, 103, 66), 'silver': (72, 127, 143),
+            'prismatic': (103, 91, 145), 'neutral': (67, 100, 115)}[paint]
+    dx = (x - deal_span(4)[0]/2) % 368 - 184
+    light = np.maximum(0, 1 - np.hypot(dx, y-217) / 147)
+    fallback = np.empty((PICK_BODY, width, 3), dtype='uint8')
+    for i, tint in enumerate(glow):
+        base = np.interp(y, [62, 135, PICK_BOTTOM], colors[:, i])
+        fallback[:, :, i] = base + (tint-base) * light
+    return Image.fromarray(fallback).convert('RGBA')
+
+
+@lru_cache(maxsize=8)
+def _veil_layers(count, paint):
+    mask, mix, wash = _veil_geometry(count)
+    border = _make_ground(mask.width, paint, PICK_BODY).resize(mask.size, Image.Resampling.BOX)
+    return mask, mix, _veil_fallback(paint), wash, border
+
+
+def _reflected_light(samples, mix):
     if not samples or len(samples) != 2 or not all(isinstance(s, Image.Image) for s in samples):
-        return fallback
+        return None
     # Only the two narrow bands outside the tip row enter the reflection.
     width = mix.width // 2
     upper, lower = samples
     upper = upper.convert('RGB').resize((width, 39), Image.Resampling.BILINEAR)
     lower = lower.convert('RGB').resize((width, 90), Image.Resampling.BILINEAR)
     if upper.getbbox() is None or lower.getbbox() is None:
-        return fallback
+        return None
     scene = Image.new('RGB', lower.size)
     scene.paste(upper)
     scene.paste(upper.transpose(Image.Transpose.FLIP_TOP_BOTTOM), (0, 39))
@@ -284,7 +298,14 @@ def _reflected_light(samples, mix, fallback):
 
 def _ambient_body(count, paint, samples, ink):
     mask, mix, fallback, wash, border = _veil_layers(count, paint)
-    body = _reflected_light(samples, mix, fallback).convert('RGBA')
+    light = _reflected_light(samples, mix)
+    if light is None:
+        body = Image.new('RGBA', mask.size)
+        for left in range(0, mask.width, fallback.width):
+            body.paste(fallback, (left, 0))
+    else:
+        body = light.convert('RGBA')
+    del light
     body.putalpha(mask)
     top = 2 * (PICK_BOTTOM-PICK_BODY)
     field = ink.crop((0, top, ink.width, ink.height)).getchannel('A')

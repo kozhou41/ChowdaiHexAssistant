@@ -6,15 +6,26 @@ A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. C
 
 **[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-Builds check for a new version on startup. Statistics and game data refresh automatically while idle. The Data Updates page (启动与诊断 → 数据更新) keeps the last 50 local sync results, including checks that found no new data.
+**Upgrading from 0.1.94?** Click 下载新版 0.2.26 to open GitHub, download the EXE under Assets, exit the old app from the tray and run the new file once. You do not need to uninstall either version. Saved settings, personal builds and launch preferences carry over for the same Windows user.
 
-After a verified sync, recommendations drop unavailable augments and completed items with no current data. They return when data is available again. The app clears expired snapshots and keeps the current, previous and pending batches. Saved personal builds stay intact.
+### Changes in 0.2.26
+
+- **App updates.** An installed copy checks once per fresh start, including launch with League. Follow progress below 检查程序更新 at the bottom left. After verification the app restarts automatically, which can briefly interrupt overlays during a match. Restoring the tray window does not trigger a new check.
+- **Status and removal.** Game phases and five readiness checks appear separately. The home page now shows elevation status. Maps and champion artwork extend behind the translucent title bar, with soft edges that keep the status text legible. The uninstaller lets you keep your settings and builds.
+- **Champion select and matches.** Improved candidate matching and local connection recovery. Shop, Tab and the playbook share champion and item data. Keyboard events supplement polling for the existing hold-to-view shortcut.
+- **Display.** Improved in-game cursor handling and scaling across monitors. Scoreboard occlusion pauses title recognition. Each Augment footer is positioned independently, keeping its normal size when space permits.
+
+**Known limitations.** Initial candidate matching can take a moment and rerolls may cause memory spikes. App updates have been simulated locally. The automatic upgrade to a future public release still needs live verification.
+
+### Statistics
+
+Win rates, Augments and items update separately while the app is idle. The Data Updates page (启动与诊断 → 数据更新) keeps the last 50 sync results. Unavailable Augments and items return to recommendations when their data is available again. Your saved builds stay intact.
 
  [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-Under **Assets**, download just the versioned **.exe** and double-click it. You can also [download 0.1.94 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.1.94/HextechAssistant-0.1.94.exe). **Code → Download ZIP** and **Source code** contain source files only.
+Under **Assets**, download the versioned **.exe** and double-click it. You can also [download 0.2.26 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.26/HextechAssistant-0.2.26.exe). **Code → Download ZIP** and **Source code** contain source files only.
 
-The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**. [Troubleshoot launch errors, update checks and frame drops](docs/guide.en.md#updates-and-troubleshooting)
+The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**. Windows may ask for administrator approval at launch so the app can read client information and detect the `~` key in game. Check 运行状态 (Status) to see the permissions in use. [Troubleshoot launch errors, update checks and frame drops](docs/guide.en.md#updates-and-troubleshooting)
 
 Overlays appear only in **ARAM: Mayhem**, including custom games. They stay hidden in regular ARAM, Summoner’s Rift and Co-op vs. AI matches, and while the game mode is still unknown.
 
@@ -48,13 +59,13 @@ The arrows mark 亮出你的剑 (Draw Your Sword) at **59.6%**, the highest win 
 
 ## Scoreboard · Tab
 
-Hold **Tab** to see your build above the full scoreboard. Core and alternative Augments appear on the left, with items and strategy on the right. Press **← / →** to switch builds. The shop recommendations follow your selection.
+Hold **Tab** to see the current build above the scoreboard. Core and alternative Augment suggestions appear on the left, with items and strategy on the right. The app cannot read every Augment you have taken. Press **← / →** to switch builds. The shop follows your selection.
 
 ![The scoreboard overlay with Augments, the selected build, items and strategy](docs/images/scoreboard.jpg)
 
 ## Shop
 
-The right column lists items in purchase order. Check marks show what you already own. Press **Shift + ← / →** in the shop or during Augment selection to switch builds.
+The right column lists the build’s recommended purchase order. Check marks come from your current inventory in the game API. Sold items no longer count as owned. Press **Shift + ← / →** in the shop or during Augment selection to switch builds.
 
 <img src="docs/images/shop.jpg" width="410" alt="The shop with a purchase list on the right and green checks for owned items">
 
@@ -81,6 +92,10 @@ The app organizes player guides into core Augments, item order and gameplay note
 For each champion, [@百香里_](https://space.bilibili.com/147521399) compiled the final tab, 高胜率组合, from individual Augment and item statistics. The complete build has no measured win rate of its own.
 
 Match statistics come from [czgreat/aramhex-data](https://github.com/czgreat/aramhex-data) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The app groups the data by champion and tier and calculates ranks and differences.
+
+## Uninstall
+
+Open 启动与诊断 → 卸载, click 一键卸载 (Uninstall) and confirm. **This also deletes personal settings and builds by default.** Check 保留个人设置和自建套路 first if you plan to reinstall. Deleting the downloaded EXE leaves the installed app and launch integration in place.
 
 ## License and credits
 

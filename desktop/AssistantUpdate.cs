@@ -2,13 +2,16 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Cache;
 using System.Reflection;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
-// This is a read-only version check. The statistics feed has a separate lifecycle.
+// Checks are read-only. Only an explicit update stages a release.
 internal static class AssistantUpdate {
     const string Repository = "yuejianli-z/Hextech-ARAM-Cheat-Sheet";
     const string RawManifest = "https://raw.githubusercontent.com/" + Repository + "/main/assistant-latest.json";
@@ -82,8 +85,16 @@ internal static class AssistantUpdate {
     }
 
     const int limit = 16384;
+    internal sealed class Published {
+        internal readonly Version Number;
+        internal readonly string Digest;
+        internal Published(Version number, string digest) { Number = number; Digest = digest; }
+    }
     internal static Version ReadVersion(Stream body) { return ReadResponseVersion(body, -1); }
     internal static Version ReadResponseVersion(Stream body, long declared) {
+        return ReadManifest(body, declared).Number;
+    }
+    internal static Published ReadManifest(Stream body, long declared) {
         if (declared > limit) throw new InvalidDataException();
         var bytes = new byte[limit + 1];
         int count = 0, n;
@@ -104,11 +115,15 @@ internal static class AssistantUpdate {
             if (release.Digest != Release.Missing && (digest == null || digest.Length != 64 ||
                 !System.Text.RegularExpressions.Regex.IsMatch(digest, @"\A[0-9a-fA-F]{64}\z")))
                 throw new InvalidDataException();
-            return version;
+            return new Published(version,digest);
         }
     }
 
     static Version RequestVersion(Uri address) {
+        return RequestManifest(address,CancellationToken.None).Number;
+    }
+    static Published RequestManifest(Uri address, CancellationToken cancel) {
+        cancel.ThrowIfCancellationRequested();
         var request = (HttpWebRequest)WebRequest.Create(address);
         const int timeout = 5000;
         request.Timeout = request.ReadWriteTimeout = timeout;
@@ -122,16 +137,19 @@ internal static class AssistantUpdate {
             using (var response = (HttpWebResponse)request.GetResponse()) {
                 if (response.StatusCode != HttpStatusCode.OK)
                     throw new InvalidDataException();
-                using (var stream = response.GetResponseStream()) return ReadResponseVersion(stream, response.ContentLength);
+                using (var stream = response.GetResponseStream()) return ReadManifest(stream, response.ContentLength);
             }
         });
-        if (Task.WaitAny(new Task[]{call}, timeout) < 0) {
+        try {
+            if (Task.WaitAny(new Task[]{call}, timeout, cancel) < 0)
+                throw new WebException("Version check timed out", WebExceptionStatus.Timeout);
+        } catch {
             call.ContinueWith(t => {
                 var late = t.Exception.GetBaseException() as WebException;
                 if (late != null && late.Response != null) late.Response.Close();
             }, TaskContinuationOptions.OnlyOnFaulted);
             System.Threading.ThreadPool.QueueUserWorkItem(delegate { request.Abort(); });
-            throw new WebException("Version check timed out", WebExceptionStatus.Timeout);
+            throw;
         }
         return call.GetAwaiter().GetResult();
     }
@@ -154,17 +172,56 @@ internal static class AssistantUpdate {
 
     static Version PublishedVersion() { return ReadPublishedVersion(null); }
 
+    static void EnsureTls() {
+        // The standalone .NET Framework launcher can inherit only SSL 3 / TLS 1.0.
+        // Keep OS negotiation (0) and modern protocol sets unchanged.
+        var protocols = ServicePointManager.SecurityProtocol;
+        const SecurityProtocolType legacy = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls | SecurityProtocolType.Tls11;
+        if (protocols != 0 && (protocols & ~legacy) == 0)
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+    }
+
+    // Pin the version the player saw. Never accept a digest from another
+    // manifest, a custom check endpoint or a version-only legacy manifest.
+    internal static string UpgradeDigest(Version expected, Func<Uri,Published> read) {
+        Published release = null;
+        FetchVersion(new Uri(RawManifest), delegate(Uri endpoint) {
+            release = read(endpoint);
+            return release.Number;
+        });
+        if (release.Number != expected)
+            throw new InvalidDataException("发布版本已变化，请重新检查更新。");
+        if (String.IsNullOrEmpty(release.Digest))
+            throw new InvalidDataException("发布清单缺少校验值，请稍后重试。");
+        return release.Digest;
+    }
+
+    internal static string StageUpgrade(Version expected, string directory, Action<int> progress, CancellationToken cancel) {
+        string digest;
+        return StageUpgrade(expected,directory,progress,cancel,out digest);
+    }
+    internal static string StageUpgrade(Version expected, string directory, Action<int> progress,
+                                        CancellationToken cancel, out string digest) {
+        digest = null;
+        cancel.ThrowIfCancellationRequested();
+        if (expected == null || expected.Build < 0 || expected.Revision >= 0)
+            throw new InvalidDataException("更新版本无效。");
+        EnsureTls();
+        string pinned;
+        try { pinned = UpgradeDigest(expected, uri => RequestManifest(uri,cancel)); }
+        catch (WebException error) { throw new IOException(Failure(error)); }
+        catch (ApiCooldown error) { throw new IOException(Failure(error)); }
+        string path = PackageDownload.Stage(expected,pinned,directory,progress,cancel);
+        digest = pinned;
+        return path;
+    }
+
     static Version ReadPublishedVersion(Action<string> record) {
         using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream("Rune.assistant.update")) {
             if (source == null) return null;
             Uri address;
             using (var reader = new StreamReader(source)) address = new Uri(reader.ReadToEnd());
-            // The standalone .NET Framework launcher can inherit only SSL 3 / TLS 1.0.
-            // Keep OS negotiation (0) and modern protocol sets unchanged.
-            var protocols = ServicePointManager.SecurityProtocol;
-            const SecurityProtocolType legacy = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls | SecurityProtocolType.Tls11;
-            if (protocols != 0 && (protocols & ~legacy) == 0)
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            EnsureTls();
             return FetchVersion(address, delegate(Uri endpoint) {
                 var clock = Stopwatch.StartNew();
                 string status = "OK";
@@ -252,4 +309,186 @@ internal static class AssistantUpdate {
     }
 
     internal static string Check(string label) { return Inspect(label).Message; }
+}
+
+// Offline-testable staging only. The caller owns a private, empty directory,
+// schedules this synchronous method off the UI thread and promotes on success.
+internal static partial class PackageDownload {
+    const string Releases = "https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v";
+    const long MaxBytes = 512L * 1024 * 1024;
+    const int MaxRedirects = 3;
+    const int BufferSize = 65536;
+
+    internal static string Stage(Version expected, string sha256, string directory, Action<int> progress, CancellationToken cancel) {
+        return StageCore(expected, sha256, directory, progress, cancel, Fetch);
+    }
+
+    sealed class Reply : IDisposable {
+        internal int Status;
+        internal string Location, Encoding, Range;
+        internal long Length;
+        internal Stream Body;
+        internal HttpWebResponse Response;
+        internal CancellationTokenRegistration Abort;
+        public void Dispose() {
+            try { if (Body != null) Body.Dispose(); }
+            finally {
+                try { if (Response != null) Response.Close(); }
+                finally { Abort.Dispose(); }
+            }
+        }
+    }
+
+    static HttpWebRequest Request(Uri uri) {
+        var req = (HttpWebRequest)WebRequest.Create(uri);
+        req.Method = "GET";
+        req.AllowAutoRedirect = false;
+        req.AutomaticDecompression = DecompressionMethods.None;
+        req.CachePolicy = new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore);
+        req.UserAgent = "HextechAssistant-Update";
+        req.Accept = "application/octet-stream";
+        req.Timeout = req.ReadWriteTimeout = 30000;
+        req.KeepAlive = false;
+        return req;
+    }
+
+    static Reply Fetch(Uri uri, CancellationToken token) {
+        var req = Request(uri);
+        var reply = new Reply();
+        try {
+            reply.Abort = token.Register(delegate {
+                ThreadPool.QueueUserWorkItem(delegate { req.Abort(); });
+            });
+            token.ThrowIfCancellationRequested();
+            var response = reply.Response = (HttpWebResponse)req.GetResponse();
+            reply.Status = (int)response.StatusCode;
+            reply.Location = response.Headers[HttpResponseHeader.Location];
+            reply.Length = response.ContentLength;
+            reply.Encoding = response.ContentEncoding;
+            reply.Range = response.Headers[HttpResponseHeader.ContentRange];
+            if (reply.Status == 200) reply.Body = response.GetResponseStream();
+            return reply;
+        } catch {
+            reply.Dispose();
+            throw;
+        }
+    }
+
+    static Uri Redirect(string location) {
+        Uri next;
+        // Check the raw authority too. Reject ambiguous slashes, userinfo,
+        // port changes, trailing dots and encoded or lookalike host names.
+        if (String.IsNullOrEmpty(location) || location.IndexOf('\\') >= 0 ||
+            location.IndexOf('#') >= 0 || !Uri.TryCreate(location, UriKind.Absolute, out next) ||
+            next.Scheme != Uri.UriSchemeHttps || next.UserInfo.Length != 0 || next.Port != 443 ||
+            (next.Host != "release-assets.githubusercontent.com" && next.Host != "objects.githubusercontent.com") ||
+            !location.StartsWith("https://" + next.Host + "/", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("更新下载地址无效。");
+        return next;
+    }
+
+    static void Copy(Reply reply, Stream file, string digest, Action<int> progress, CancellationToken token) {
+        long declared = reply.Length, total = 0;
+        if (reply.Body == null || declared == 0 || declared < -1 || declared > MaxBytes ||
+            !String.IsNullOrEmpty(reply.Range) || (!String.IsNullOrEmpty(reply.Encoding) &&
+            !String.Equals(reply.Encoding, "identity", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("更新文件长度或格式无效。");
+        int last = 0;
+        var buffer = new byte[BufferSize];
+        using (var hash = SHA256.Create()) {
+            for (;;) {
+                token.ThrowIfCancellationRequested();
+                int count = reply.Body.Read(buffer, 0, buffer.Length);
+                token.ThrowIfCancellationRequested();
+                if (count == 0) break;
+                total += count;
+                if (total > MaxBytes || (declared > 0 && total > declared))
+                    throw new InvalidDataException("更新文件过大或响应长度错误。");
+                file.Write(buffer, 0, count);
+                hash.TransformBlock(buffer, 0, count, null, 0);
+                if (progress != null && declared > 0) {
+                    int percent = Math.Min(99, (int)(total * 100 / declared));
+                    if (percent > last) progress(last = percent);
+                }
+            }
+            if (total == 0 || (declared > 0 && total != declared))
+                throw new InvalidDataException("更新文件不完整。");
+            hash.TransformFinalBlock(buffer, 0, 0);
+            string actual = BitConverter.ToString(hash.Hash).Replace("-", "");
+            if (!String.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("更新文件校验失败。");
+        }
+    }
+
+    static void CheckVersion(string path, string version) {
+        var info = FileVersionInfo.GetVersionInfo(path);
+        if (info.ProductName != "海斗小抄" || info.ProductVersion != version || info.FileVersion != version + ".0")
+            throw new InvalidDataException("下载的程序或版本不匹配。");
+    }
+
+    static string StageCore(Version expected, string digest, string directory, Action<int> progress,
+                            CancellationToken cancel, Func<Uri,CancellationToken,Reply> fetch) {
+        cancel.ThrowIfCancellationRequested();
+        if (expected == null || expected.Build < 0 || expected.Revision >= 0 ||
+            expected.Major > 65535 || expected.Minor > 65535 || expected.Build > 65535 ||
+            digest == null || digest.Length != 64 ||
+            !System.Text.RegularExpressions.Regex.IsMatch(digest, @"\A[0-9a-fA-F]{64}\z"))
+            throw new InvalidDataException("更新清单缺少有效版本或校验值。");
+        directory = Path.GetFullPath(directory);
+        if ((File.GetAttributes(directory) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory)
+            throw new IOException("更新暂存目录无效。");
+        foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
+            throw new IOException("更新暂存目录必须为空。");
+        string version = expected.ToString(), name = "HextechAssistant-" + version + ".exe";
+        string path = Path.Combine(directory, name);
+        Uri uri = new Uri(Releases + version + "/" + name);
+        bool created = false, verified = false;
+        using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel)) {
+            limit.CancelAfter(TimeSpan.FromMinutes(20));
+            var token = limit.Token;
+            try {
+                if (progress != null) progress(0);
+                for (int redirects = 0; ; ++redirects) {
+                    token.ThrowIfCancellationRequested();
+                    using (var reply = fetch(uri,token)) {
+                        int code = reply.Status;
+                        if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                            && redirects < MaxRedirects) {
+                            uri = Redirect(reply.Location);
+                            continue;
+                        }
+                        if (code != 200) throw new InvalidDataException("更新下载响应异常，HTTP " + code);
+                        token.ThrowIfCancellationRequested();
+                        using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                                         BufferSize, FileOptions.SequentialScan)) {
+                            created = true;
+                            Copy(reply, file, digest, progress, token);
+                            file.Flush(true);
+                        }
+                    }
+                    break;
+                }
+                token.ThrowIfCancellationRequested();
+                CheckVersion(path,version);
+                token.ThrowIfCancellationRequested();
+                if (progress != null) progress(100);
+                token.ThrowIfCancellationRequested();
+                verified = true;
+                return path;
+            } catch (Exception error) {
+                var web = error as WebException;
+                if (web != null && web.Response != null) web.Response.Close();
+                cancel.ThrowIfCancellationRequested();
+                if (token.IsCancellationRequested) throw new TimeoutException("更新下载超时。");
+                if (web != null) throw new IOException("更新下载失败，" + web.Status);
+                throw;
+            } finally {
+                if (created && !verified) {
+                    try { File.Delete(path); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+    }
 }

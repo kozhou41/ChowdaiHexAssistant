@@ -8,11 +8,15 @@ import game_states as gs
 
 
 class ModeConfirmation(unittest.TestCase):
-    def read(self, fields, flow=None):
+    def read(self, fields, flow=None, subset=None):
         session = dict(localPlayerCellId=1, myTeam=[dict(cellId=1, championId=36)])
         session.update(fields)
         def serve(req, timeout):
             self.assertEqual(req.get_method(), 'GET')
+            if req.full_url.endswith('/subset-champion-list'):
+                if isinstance(subset, Exception):
+                    raise subset
+                return io.BytesIO(json.dumps(subset).encode())
             data = flow if '/lol-gameflow/' in req.full_url else session
             return io.BytesIO(json.dumps(data).encode())
         with patch.dict(gs._draft, dict(data=None, at=0., phase=None), clear=True), \
@@ -23,6 +27,25 @@ class ModeConfirmation(unittest.TestCase):
              patch.object(gs, 'lcu_port_token', return_value=('12345', 'fixture-only')), \
              patch.object(gs._OPENER, 'open', side_effect=serve):
             return gs.champ_select_payload()
+
+    def test_missing_initial_ids_allow_only_confirmed_pending_local_titles(self):
+        pick = dict(queueId=2400, allowSubsetChampionPicks=True,
+                    actions=[[dict(actorCellId=1, type='pick', completed=False)]])
+        for subset in (TimeoutError(), [], [23,23], {'invalid':True}):
+            with self.subTest(subset=subset):
+                row = self.read(pick, subset=subset)
+                self.assertTrue(row['draft']['readInitialTitles'])
+                self.assertIsNone(row['heroId'])
+                self.assertEqual(row['draft']['initialChoices'], [])
+        row = self.read(pick, subset=[11,23])
+        self.assertNotIn('readInitialTitles', row['draft'])
+        self.assertEqual(row['draft']['initialChoices'], [11,23])
+        for override in (dict(queueId=450), dict(gameMode='ARAM'), dict(localPlayerCellId=7),
+                         dict(isSpectating=True), dict(allowSubsetChampionPicks=False),
+                         dict(actions=[[dict(actorCellId=1, type='pick', completed=True)]])):
+            with self.subTest(override=override):
+                row = self.read(dict(pick, **override), subset=TimeoutError())
+                self.assertNotIn('readInitialTitles', row['draft'])
 
     def test_both_queues_and_unknown_mode(self):
         for qid in (2400, 3270, 450, 420, 830, 0, True, None, "2400", 2400.0):

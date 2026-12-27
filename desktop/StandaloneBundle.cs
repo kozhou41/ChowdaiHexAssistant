@@ -5,6 +5,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Text;
 
 // A single public EXE. Its immutable, versioned resources are prepared privately.
@@ -45,7 +47,7 @@ internal static class StandaloneBundle {
         using (var payload = assembly.GetManifestResourceStream("Rune.payload.zip")) {
             if (payload == null) throw BadPayload("缺少内置资源");
             VerifyPayload(payload, PayloadId(assembly));
-            RequiredSizes(payload);
+            RequiredSizes(assembly, payload);
         }
     }
 
@@ -59,7 +61,7 @@ internal static class StandaloneBundle {
             string id = PayloadId(assembly);
 
             bool verified = false;
-            Dictionary<string, long> sizes = null;
+            FileChecks sizes = null;
             var failures = new List<Exception>();
             var notes = new List<string>();
             foreach (string parent in parents) {
@@ -67,9 +69,9 @@ internal static class StandaloneBundle {
                 try {
                     string home = Path.GetFullPath(parent);
                     string final = Path.Combine(home, "r6-" + id.Substring(0, 20));
-                    if (IsComplete(final, id, payload, ref sizes)) return final;
+                    if (IsComplete(final, id, assembly, payload, ref sizes)) return final;
                     if (!verified) { VerifyPayload(payload, id); verified = true; }
-                    if (sizes == null) sizes = RequiredSizes(payload);
+                    if (sizes == null) sizes = RequiredSizes(assembly, payload);
                     Directory.CreateDirectory(home);
                     // Keep the staging path shorter than the installed path on legacy Windows.
                     string candidate = Path.Combine(home, ".p-" + ShortId());
@@ -80,7 +82,7 @@ internal static class StandaloneBundle {
                     CheckExtracted(stage, sizes);
                     File.WriteAllText(Path.Combine(stage, ".complete"), id, new UTF8Encoding(false));
                     if (!HasMarker(stage, id)) throw new IOException("无法保存运行资源的完成标记。");
-                    if (IsComplete(final, id, payload, ref sizes)) return final;
+                    if (IsComplete(final, id, assembly, payload, ref sizes)) return final;
                     if (Directory.Exists(final)) {
                         Directory.Move(final, Path.Combine(home, ".old-" + ShortId()));
                     }
@@ -114,40 +116,127 @@ internal static class StandaloneBundle {
         return File.Exists(marker) && File.ReadAllText(marker).Trim() == id;
     }
 
-    // Read only the central directory on a warm launch. A cache marker survives
-    // truncation of individual files and cannot establish their expected sizes.
-    static Dictionary<string, long> RequiredSizes(Stream payload) {
-        var sizes = new Dictionary<string, long>();
+    // The installed manifest is part of the cache, not a source of expected hashes.
+    sealed class FileChecks {
+        internal readonly Dictionary<string, long> Sizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, string> Hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+    }
+
+    static bool AppScript(string name) {
+        if (name.StartsWith("runtime/", StringComparison.Ordinal)) {
+            switch (Path.GetExtension(name).ToLowerInvariant()) {
+                case ".exe": case ".dll": case ".pyd": case ".zip":
+                case ".py": case ".pth": case "._pth": return true;
+            }
+            return false;
+        }
+        return name.StartsWith("mvp/", StringComparison.Ordinal) &&
+            (name.EndsWith(".py", StringComparison.Ordinal) || name.EndsWith(".js", StringComparison.Ordinal) ||
+             name.EndsWith(".ps1", StringComparison.Ordinal) || name.EndsWith(".manifest", StringComparison.Ordinal) ||
+             name == "mvp/package.json");
+    }
+
+    static void ReadAppHashes(Assembly assembly, HashSet<string> names, FileChecks checks) {
+        using (var source = assembly.GetManifestResourceStream("Rune.app.sha256")) {
+            if (source == null) throw BadPayload("缺少程序校验清单");
+            try {
+                using (var reader = new StreamReader(source, new UTF8Encoding(false, true), false)) {
+                    string line;
+                    while ((line = reader.ReadLine()) != null) {
+                        if (line.Length < 67 || line[64] != ' ' || line[65] != ' ')
+                            throw BadPayload("应用校验清单格式有误");
+                        string hash = line.Substring(0, 64), name = line.Substring(66);
+                        // Only canonical names from this ZIP may be removed, exactly once.
+                        if (hash.Trim("0123456789abcdef".ToCharArray()).Length != 0 || !names.Remove(name))
+                            throw BadPayload("应用校验清单条目无效或重复");
+                        checks.Hashes.Add(name.Replace('/', '\\'), hash);
+                    }
+                }
+            } catch (DecoderFallbackException) { throw BadPayload("应用校验清单编码有误"); }
+            if (names.Count != 0) throw BadPayload("应用校验清单不完整");
+        }
+    }
+
+    static FileChecks RequiredSizes(Assembly assembly, Stream payload) {
+        var checks = new FileChecks();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var invalid = Path.GetInvalidFileNameChars();
         payload.Position = 0;
         using (var archive = new ZipArchive(payload, ZipArchiveMode.Read, true)) {
+            foreach (var entry in archive.Entries) {
+                string name = entry.FullName;
+                if (!AppScript(name)) continue;
+                foreach (string part in name.Split('/')) {
+                    if (part.Length == 0 || part.IndexOfAny(invalid) >= 0 || part.EndsWith(".", StringComparison.Ordinal)
+                        || part.EndsWith(" ", StringComparison.Ordinal)) throw BadPayload("应用资源路径无效");
+                }
+                string file = name.Replace('/', '\\');
+                if (!names.Add(name) || checks.Sizes.ContainsKey(file)) throw BadPayload("应用资源路径重复");
+                checks.Sizes.Add(file, entry.Length);
+            }
             foreach (string file in Required) {
                 var entry = archive.GetEntry(file.Replace('\\', '/'));
                 if (entry == null || entry.Length <= 0) throw BadPayload("缺少有效的 " + file);
-                sizes.Add(file, entry.Length);
+                checks.Sizes[file] = entry.Length;
             }
         }
-        return sizes;
+        ReadAppHashes(assembly, names, checks);
+        return checks;
     }
 
-    static string FileIssue(string folder, Dictionary<string, long> sizes) {
-        foreach (var item in sizes) {
-            var file = new FileInfo(Path.Combine(folder, item.Key));
-            if (!file.Exists) return "找不到 " + item.Key;
-            if (file.Length != item.Value) return item.Key + " 大小异常";
+    // Validate the packaged interpreters, extensions and scripts on cache hits
+    // as well as first launch. Use a single read handle, including long paths.
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string file,uint access,uint share,IntPtr security,
+        uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetFileAttributesW(string path);
+    static bool RegularDirectory(string path) {
+        uint flags=GetFileAttributesW(path);
+        return flags!=0xffffffff && (flags & 0x410)==0x10;
+    }
+    static string FileIssue(string folder, FileChecks checks) {
+        string full=Path.GetFullPath(folder);
+        if (full.StartsWith(@"\\",StringComparison.Ordinal)) return "运行资源必须位于本机";
+        string prefix=@"\\?\"+full.TrimEnd('\\')+@"\";
+        if (!RegularDirectory(prefix.TrimEnd('\\'))) return "运行目录不可用";
+        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var hash = new SHA256Cng()) {
+            foreach (var item in checks.Sizes) {
+                string path=prefix+item.Key;
+                for (int i=item.Key.IndexOf('\\');i>=0;i=item.Key.IndexOf('\\',i+1)) {
+                    string parent=prefix+item.Key.Substring(0,i);
+                    if (seen.Add(parent) && !RegularDirectory(parent)) return "找不到有效的资源目录，无法读取 "+item.Key;
+                }
+                uint attr=GetFileAttributesW(path);
+                if (attr==0xffffffff || (attr & 0x410)!=0) return "找不到有效文件 "+item.Key;
+                using (var handle=CreateFileW(path,0x80000000,1,IntPtr.Zero,3,0x08200000,IntPtr.Zero)) {
+                    if (handle.IsInvalid) return "资源无法读取 "+item.Key;
+                    using (var file=new FileStream(handle,FileAccess.Read,65536)) {
+                        if (file.Length!=item.Value) return item.Key+" 大小异常";
+                        string expected;
+                        if (checks.Hashes.TryGetValue(item.Key,out expected)) {
+                            string actual=BitConverter.ToString(hash.ComputeHash(file)).Replace("-","");
+                            if (!String.Equals(expected,actual,StringComparison.OrdinalIgnoreCase))
+                                return item.Key+" 内容异常";
+                        }
+                    }
+                }
+            }
         }
         return null;
     }
 
-    static bool IsComplete(string folder, string id, Stream payload, ref Dictionary<string, long> sizes) {
+    static bool IsComplete(string folder, string id, Assembly assembly, Stream payload, ref FileChecks sizes) {
         if (!HasMarker(folder, id)) return false;
-        if (sizes == null) sizes = RequiredSizes(payload);
+        if (sizes == null) sizes = RequiredSizes(assembly, payload);
         string issue = FileIssue(folder, sizes);
         if (issue == null) return true;
         Program.Log("bundle cache repair: " + issue);
         return false;
     }
 
-    static void CheckExtracted(string folder, Dictionary<string, long> sizes) {
+    static void CheckExtracted(string folder, FileChecks sizes) {
         string issue = FileIssue(folder, sizes);
         if (issue == null) return;
         // Allow a short delay for filesystem filters before reporting a loss.

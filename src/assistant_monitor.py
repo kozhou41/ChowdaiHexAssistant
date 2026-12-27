@@ -23,6 +23,11 @@ LOCAL = Path(os.environ['LOCALAPPDATA'])
 PLAYER_OUTPUT = LOCAL / 'LOLHextechAssistant/performance'
 REQUESTED_EXE = None
 BUNDLES = LOCAL / 'HextechRuneAssistant/bundles'
+TEMP = Path(os.environ.get('TEMP') or os.environ.get('TMP') or LOCAL/'Temp')
+BUNDLE_PARENTS = (BUNDLES, TEMP/'HextechRuneAssistant/bundles', LOCAL/'Hextech', TEMP/'Hextech')
+WORKER_IMAGES = {'python.exe': 'python', 'pythonw.exe': 'python', 'node.exe': 'node'}
+QUERY_LIMITED = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION, including memory counters
+STILL_ACTIVE = 259
 LOGS = LOCAL / 'LOLHextechAssistant/run/out'
 ROOT_NAME = '海斗小抄.exe'
 APP_DIR = LOCAL / 'LOLHextechAssistant/app'
@@ -62,6 +67,24 @@ def installed_image(path, name):
             and len(version) in (3, 4) and all(v.isascii() and v.isdigit() for v in version))
 
 
+def worker_bundle(path):
+    """Match StandaloneBundle.Prepare, including short paths and the portable ZIP."""
+    runtime = WORKER_IMAGES.get(path.name.casefold())
+    if not runtime or path.parent.name.casefold() != runtime or path.parent.parent.name.casefold() != 'runtime':
+        return None
+    home = path.parent.parent.parent
+    if REQUESTED_EXE and home == REQUESTED_EXE.parent / '_internal':
+        return home
+    # The desktop's actual bundled interpreter also covers a custom Windows temp path.
+    if ROOT.name == 'mvp' and home == ROOT.parent:
+        return home
+    name = home.name.casefold()
+    if (home.parent in BUNDLE_PARENTS and len(name) == 23 and name.startswith('r6-')
+            and all(ch in '0123456789abcdef' for ch in name[3:])):
+        return home
+    return None
+
+
 def linked_helper():
     # A running workbench can outlive an update and rebind.
     try:
@@ -89,6 +112,8 @@ def root_role(handle):
     if not arg.buffer or not C.addressof(buf) <= arg.buffer <= C.addressof(buf)+len(buf)-arg.length:
         return '桌面或监听器'
     args = C.wstring_at(arg.buffer, arg.length // 2).lower().split()
+    if '--playbook' in args:
+        return '玩法键'
     if '--watch-league' in args:
         return '启动监听'
     return '桌面（自动）' if '--league-auto-start' in args or '--league-client' in args else '桌面（手动）'
@@ -142,11 +167,15 @@ def last_line(path, max_age=55):
 def health():
     try:
         data = json.loads((LOGS/'assistant-health.json').read_text('utf-8-sig'))
-        if abs(time.time()-float(data['wall'])) <= 55:
-            return {**{w['pid']: w['name'] for w in data['workers']}, data['pid']: '监督器'}
-    except (OSError, ValueError, KeyError, TypeError):
+        wall = float(data['wall'])
+        if data.get('state') == 'running' and abs(time.time()-wall) <= 55:
+            workers = {w['pid']: w['name'] for w in data['workers'] if w['alive'] is True}
+            workers[data['pid']] = '监督器'
+            if all(type(pid) is int and 0 < pid <= 0xffffffff for pid in workers):
+                return round(wall * 1e7) + 116444736000000000, data['pid'], workers
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         pass
-    return {}
+    return 0, None, {}
 
 
 class MemoryEx2(win.Memory):
@@ -171,15 +200,20 @@ def memory_usage(handle):
     return m.private / 1024**2, m.rss / 1024**2, private_rss
 
 
-def counters(handle):
+def process_times(handle):
     a, b, k, u = (W.FILETIME() for _ in range(4))
     if not HANDLE.GetProcessTimes(handle, C.byref(a), C.byref(b), C.byref(k), C.byref(u)):
+        return None
+    return win.ticks(a), (win.ticks(k)+win.ticks(u))/1e7
+
+
+def counters(handle, times):
+    if not times:
         return None
     commit, rss, private_rss = memory_usage(handle)
     io = win.IO()
     got_io = HANDLE.GetProcessIoCounters(handle, C.byref(io))
-    return (win.ticks(a), (win.ticks(k)+win.ticks(u))/1e7,
-            commit, rss, io.read_bytes if got_io else None, io.write_bytes if got_io else None, private_rss)
+    return (*times, commit, rss, io.read_bytes if got_io else None, io.write_bytes if got_io else None, private_rss)
 
 
 def values(now, before, elapsed):
@@ -232,95 +266,117 @@ class Collector:
         self.last_mono = now
         snap = win.processes()
         names = {p['name'].lower() for p in snap.values()}
-        workers = health()
+        health_time, supervisor, workers = health()
+        owned_health = False
         nodes = {}
         unavailable = []
         helper = linked_helper()
-        root_names = {ROOT_NAME.casefold(), DESKTOP_NAME.casefold()}
-        if helper:
-            root_names.add(helper.name.casefold())
-        if REQUESTED_EXE:
-            root_names.add(REQUESTED_EXE.name.casefold())
+        # The downloaded file can be renamed. Only trust the exact path supplied
+        # by the desktop, the installed copy, or a known local workbench build.
+        launchers = {path for path in (REQUESTED_EXE, helper) if path}
+        if not REQUESTED_EXE and ROOT.name != 'mvp':
+            launchers.update(ROOT / folder / ROOT_NAME for folder in ('release', 'standalone-preview-build'))
+        root_names = {path.name.casefold() for path in launchers} | {DESKTOP_NAME.casefold(), LINK_NAME.casefold()}
         roots = {pid for pid,p in snap.items() if p['name'].casefold() in root_names}
-        frontier = list(roots | (set(self.prior) & snap.keys()) | (workers.keys() & snap.keys()))
+        # Visit the live trees before attempting to recover orphaned workers.
+        frontier = list(self.prior.keys() & snap.keys())
+        if supervisor in snap:
+            frontier.append(supervisor)
+        frontier.extend(roots)
         children = {}
         for p in snap.values():
-            children.setdefault(p['parent'], []).append(p['pid'])
+            if p['name'].casefold() in WORKER_IMAGES:
+                children.setdefault(p['parent'], []).append(p['pid'])
         visited = set()
         while frontier:
             pid = frontier.pop()
             if pid in visited or pid == os.getpid():
                 continue
             visited.add(pid)
-            handle = HANDLE.OpenProcess(0x1010, False, pid) or HANDLE.OpenProcess(0x1000, False, pid)
+            name = snap[pid]['name'].casefold()
+            if pid not in roots and name not in WORKER_IMAGES:
+                continue
+            # Never reopen a PID between verification and sampling. An exited
+            # worker can hand its number to another program at any time.
+            handle = HANDLE.OpenProcess(QUERY_LIMITED, False, pid)
             if not handle:
-                if pid in roots or pid in self.prior:
+                if pid in roots or pid in self.prior or pid in workers:
                     unavailable.append(pid)
                 continue
             try:
                 path = Path(win.path_for(handle))
-                raw = counters(handle)
-                if not raw:
-                    if pid in roots or pid in self.prior:
+                if not path.is_absolute():
+                    if pid in roots or pid in self.prior or pid in workers:
                         unavailable.append(pid)
                     continue
-                # A manually opened desktop can remain live after a rebind.
-                # Match its actual installation, never a similarly named download.
-                root = pid in roots and (path.name.casefold() == ROOT_NAME.casefold()
-                    or path == REQUESTED_EXE or path == helper or installed_image(path, DESKTOP_NAME))
-                owned_worker = path.is_relative_to(BUNDLES)
-                old = self.prior.get(pid)
-                if not root and not owned_worker:
+                if path.name.casefold() != name:
                     continue
+                root = pid in roots and (path in launchers or installed_image(path, DESKTOP_NAME) or installed_image(path, LINK_NAME))
+                bundle = None if root else worker_bundle(path)
+                if not root and not bundle:
+                    continue
+                times = process_times(handle)
+                status = W.DWORD()
+                if not times or times[0] <= 0 or not HANDLE.GetExitCodeProcess(handle, C.byref(status)):
+                    unavailable.append(pid)
+                    continue
+                if status.value != STILL_ACTIVE:
+                    continue
+                created = times[0]
+                old = self.prior.get(pid)
+                if old and (old['path'] != path or old['raw'][0] != created):
+                    old = None
+                parent_id = snap[pid]['parent']
+                parent = nodes.get(parent_id)
+                from_parent = (parent and parent['raw'][0] <= created
+                               and (parent['root'] or parent['bundle'] == bundle))
+                from_health = (not root and pid in workers and created <= health_time
+                               and name in ('python.exe', 'pythonw.exe')
+                               and (pid == supervisor or parent_id == supervisor and from_parent))
+                if not (root or from_parent or old or from_health):
+                    continue
+                raw = counters(handle, times)
                 if root:
-                    cache_key = (pid, raw[0])
+                    cache_key = (pid, created, path)
                     if cache_key not in self.cached_roots:
-                        role = '启动监听' if path == helper else root_role(handle)
+                        role = root_role(handle)
+                        if name == LINK_NAME.casefold() and role != '玩法键':
+                            role = '启动监听' if role == '桌面（手动）' else '联动或玩法键'
                         self.cached_roots[cache_key] = (role, self.root_build(path))
                     role, build = self.cached_roots[cache_key]
                 else:
-                    role = workers.get(pid, '内部组件')
-                    build = old['build'] if old and old['raw'][0] == raw[0] else ''
-                nodes[pid] = dict(raw=raw, role=role, build=build, parent=snap[pid]['parent'], path=path, root=root)
+                    role = old['role'] if old else '内部组件'
+                    if from_health:
+                        role = workers[pid]
+                        owned_health = True
+                    # Only inherit through a verified parent. A surviving orphan
+                    # keeps its previous build until its process identity changes.
+                    build = old['build'] if old else '资源包 '+bundle.name
+                    if from_parent:
+                        build = parent['build']
+                nodes[pid] = dict(raw=raw, role=role, build=build, path=path, root=root, bundle=bundle)
                 frontier.extend(children.get(pid, ()))
             finally:
                 HANDLE.CloseHandle(handle)
-        # Resolve only live PID+creation ancestry. Orphaned bundled workers retain their previous identity.
-        for pid, node in nodes.items():
-            if node['root']:
-                continue
-            parent = node
-            chain = {pid}
-            while parent['parent'] in nodes and parent['parent'] not in chain:
-                pp = nodes[parent['parent']]
-                if pp['raw'][0] > parent['raw'][0]:
-                    break
-                chain.add(parent['parent'])
-                if pp['root']:
-                    node['build'] = pp['build']
-                    break
-                parent = pp
-            if not node['build']:
-                node['build'] = '资源包 '+node['path'].relative_to(BUNDLES).parts[0]
         roles = []
         for pid, node in sorted(nodes.items()):
             old = self.prior.get(pid)
-            rates = values(node['raw'], old['raw'] if old else None, elapsed)
+            rates = values(node['raw'], old['raw'] if old and old['path'] == node['path'] else None, elapsed)
             roles.append(dict(pid=pid, role=node['role'], build=node['build'], **rates))
         departed = sorted(pid for pid,old in self.prior.items()
-                          if pid not in nodes or old['raw'][0] != nodes[pid]['raw'][0])
+                          if pid not in nodes or old['raw'][0] != nodes[pid]['raw'][0] or old['path'] != nodes[pid]['path'])
         self.prior = nodes
-        self.cached_roots = {k:v for k,v in self.cached_roots.items() if k[0] in nodes}
+        active_roots = {(pid,n['raw'][0],n['path']) for pid,n in nodes.items() if n['root']}
+        self.cached_roots = {k:v for k,v in self.cached_roots.items() if k in active_roots}
         # Counts at t describe currently live processes. Short-lived processes between polls can be missed.
-        monitor_handle = HANDLE.OpenProcess(0x1010, False, os.getpid())
+        monitor_handle = HANDLE.OpenProcess(QUERY_LIMITED, False, os.getpid())
         try:
-            raw_self = counters(monitor_handle) if monitor_handle else None
+            raw_self = counters(monitor_handle, process_times(monitor_handle)) if monitor_handle else None
         finally:
             if monitor_handle:
                 HANDLE.CloseHandle(monitor_handle)
         own = values(raw_self, self.self_prior, elapsed)
         self.self_prior = raw_self
-        owned_health = bool(workers.keys() & nodes.keys())
         state = last_line(LOGS/'states.jsonl', 12).get('state') if owned_health else None
         if 'league of legends.exe' in names:
             phase = {'death':'阵亡','loading':'加载'}.get(state, '对局')

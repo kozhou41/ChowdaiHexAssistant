@@ -31,7 +31,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from perf_runtime import Metrics
-from league_draft_log import DraftLog, KIWI_QUEUE_IDS
+from event_journal import EventJournal, progress
+from live_feed import LiveFeedHealth  # Preserve the standalone API.
+from league_draft_log import DraftLog, KIWI_QUEUE_IDS, custom_game_flag, ordinary_aram
 
 URL = 'https://127.0.0.1:2999/liveclientdata/allgamedata'
 OFFLINE, IN_GAME, DEATH = 'offline', 'in_game', 'death'
@@ -77,6 +79,7 @@ def _refresh_champions():
 # ---- LCU 阶段：只用来判断「加载中 / 等待对局数据」，不做任何游戏内操作 ----
 import base64
 import re
+import stat
 import subprocess
 
 _pt_cache = {'pt': None, 'at': 0.0, 'phase': None, 'phase_at': 0.0, 'neg_at': 0.0}
@@ -88,9 +91,98 @@ LCU_REFUSED_REDISCOVER_INTERVAL = 5.0
 # One local poll per 400 ms state tick during a queue/selection. A live game
 # still gets the normal 2 s phase cache and 1.2 s read timeout.
 _DRAFT_POLL = .35
+_PHASE_CACHE = 2.
 _PREGAME = ('Lobby', 'Matchmaking', 'ReadyCheck')
 _IDLE_GAME_TIMEOUT = .15
+_IDLE_RECHECK = 2.
+_OPTIONAL_TIMEOUT = .25
 LOADING, WAITING = 'loading', 'waiting'
+
+
+def _record_lcu(outcome):
+    metrics = _pt_cache.get('request_metrics')
+    if metrics is not None:
+        metrics.count('lcu_' + outcome)
+
+
+class _ReadDeferred(OSError):
+    """No packet was sent. This is distinct from an unsuccessful request."""
+
+
+def _retry_after(error):
+    # A numeric delay or an HTTP date. Do not retain the response or log its headers.
+    value = str((getattr(error, 'headers', None) or {}).get('Retry-After', '')).strip()
+    if value and len(value) <= 128:
+        if value.isascii() and value.isdigit():
+            return min(86400., float(value))
+        try:
+            from email.utils import parsedate_to_datetime
+            stamp = parsedate_to_datetime(value)
+            if stamp.tzinfo is not None:
+                return max(0., min(86400., stamp.timestamp() - time.time()))
+        except (ValueError, TypeError, OverflowError, OSError, IndexError):
+            pass
+    return 0.
+
+
+class _ReadPause:
+    """Bounded local backoff per route. The next normal tick rechecks readiness."""
+    def __init__(self):
+        self.failures = 0
+        self.until = 0.
+
+    def waiting(self):
+        return self.until > 0. and time.monotonic() < self.until
+
+    def failed(self, error, *, optional=False):
+        code = error.code if isinstance(error, urllib.error.HTTPError) else None
+        overload = code in (429, 503)
+        if not overload and not optional:
+            self.clear()
+            return
+        self.failures = min(4, self.failures + 1)
+        # Optional reads get one immediate retry on transient errors. Never
+        # turn this into a blind retry after explicit throttling or overload.
+        if self.failures > 1 or overload:
+            delay = min(4., .5 * 2 ** (self.failures - 1))
+            self.until = time.monotonic() + max(delay, _retry_after(error) if overload else 0.)
+
+    def clear(self):
+        self.failures = 0
+        self.until = 0.
+
+
+def _lcu_json(stage, req, timeout):
+    """Count only explicit HTTP attempts, including transport and parse failures."""
+    from contextlib import nullcontext
+    metrics = _pt_cache.get('request_metrics')
+    # All three session consumers read the same path. Failure of the optional
+    # initial list must not delay phase, selection, mode or live-game reads.
+    key = 'session' if stage in ('launch', 'champion') else stage
+    pauses = _pt_cache.setdefault('route_pauses', {})
+    pause = pauses.get(key)
+    if pause is not None and pause.waiting():
+        raise _ReadDeferred()
+    try:
+        with (metrics.span('lcu_http_' + stage) if metrics is not None else nullcontext()):
+            value = _read_local_json(req, timeout)
+    except (OSError, http.client.HTTPException) as error:
+        if pause is None:
+            pause = pauses[key] = _ReadPause()
+        pause.failed(error, optional=key in ('choices','flow'))
+        raise
+    pauses.pop(key, None)
+    return value
+
+
+def _lcu_error(error):
+    if isinstance(error, _ReadDeferred):
+        return 'backoff'
+    if isinstance(error, urllib.error.HTTPError) and error.code in (401, 403, 404, 410, 429, 503):
+        return 'http_' + str(error.code)
+    if isinstance(getattr(error, 'reason', error), PermissionError):
+        return 'denied'
+    return _feed_error(error)
 
 
 def _lcu_process_ids():
@@ -123,16 +215,36 @@ def _lcu_process_ids():
             ok = kernel.Process32FirstW(handle, ctypes.byref(entry))
             if not ok:
                 return None
-            found, clients = [], []
+            found, clients, playing = [], [], False
+            ux_parent = None
+            kernel.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            own_session, session = wintypes.DWORD(), wintypes.DWORD()
+            if not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(own_session)):
+                return None
             while ok:
-                if entry.exe.lower() == 'leagueclientux.exe':
-                    found.append(entry.pid)
-                elif entry.exe.lower() == 'leagueclient.exe':
-                    clients.append(entry.pid)
+                name = entry.exe.lower()
+                # Match the session already used by the client query. A second
+                # Windows login must neither block ours nor wake our game feed.
+                if name in ('leagueclientux.exe', 'leagueclient.exe', 'league of legends.exe'):
+                    if not kernel.ProcessIdToSessionId(entry.pid, ctypes.byref(session)):
+                        return None  # uncertain ownership; do not assume it belongs to us
+                    if session.value == own_session.value:
+                        if name == 'leagueclientux.exe':
+                            found.append(entry.pid)
+                            ux_parent = entry.parent
+                        elif name == 'leagueclient.exe':
+                            clients.append(entry.pid)
+                        else:
+                            playing = True
                 ok = kernel.Process32NextW(handle, ctypes.byref(entry))
             if ctypes.get_last_error() not in (0, 18):  # ERROR_NO_MORE_FILES
                 return None
+            pair = None
+            if len(found) == len(clients) == 1 and clients[0] == ux_parent:
+                pair = (ux_parent, found[0])
+            _pt_cache['client_pair'] = pair
             _pt_cache['league_client_pids'] = tuple(sorted(clients))
+            _pt_cache['game_process'] = playing
             return tuple(sorted(found))
         finally:
             kernel.CloseHandle(handle)
@@ -142,7 +254,7 @@ def _lcu_process_ids():
 
 def _lcu_client_presence(now):
     """Probe cheaply and invalidate a negative result when the client appears."""
-    if now - _pt_cache.get('process_probe_at', float('-inf')) < LCU_PROCESS_PROBE_INTERVAL:
+    if 0 <= now - _pt_cache.get('process_probe_at', float('-inf')) < LCU_PROCESS_PROBE_INTERVAL:
         return _pt_cache.get('process_probe_ids')
     try:
         ids = _lcu_process_ids()
@@ -150,48 +262,229 @@ def _lcu_client_presence(now):
         ids = None
     _pt_cache['process_probe_at'] = now
     _pt_cache['process_probe_ids'] = ids
+    if ids is None:
+        for key in ('game_process', 'client_pair', 'league_client_pids'):
+            _pt_cache.pop(key, None)
+    if (_pt_cache.get('registration_owner') is not None
+            and _pt_cache['registration_owner'] != _pt_cache.get('client_pair')):
+        _pt_cache.pop('registration_owner', None)
+        _pt_cache.update(pt=None, at=0., phase=None, phase_at=0., endpoint_owner=None)
+        _forget_draft()
     if ids is not None:
         previous = _pt_cache.get('process_last_ids')
+        owner = _pt_cache.get('endpoint_owner')
+        if 'endpoint_owner' in _pt_cache and _pt_cache.get('pt') and ids != owner:
+            # A new or ambiguous UX invalidates the endpoint immediately.
+            # A previous unavailable snapshot also needs revalidation once
+            # we can identify the owner, even if only a single UX is visible.
+            _pt_cache.update(pt=None, at=0., phase=None, phase_at=0., endpoint_owner=None)
+            _forget_draft()
         if ids and ids != previous:
+            _pt_cache.pop('route_pauses', None)
             _pt_cache['neg_at'] = 0.0
+            _pt_cache.pop('discovery_failures', None)
+            _pt_cache.pop('empty_arguments', None)
+            _clear_endpoint_errors()
+            _clear_phase_errors()
         _pt_cache['process_last_ids'] = ids
     return ids
 
 
-def lcu_port_token(force=False):
-    """从 LeagueClientUx.exe 命令行取 (port, token)。凭据只在本进程内存里，不打印不落盘。"""
-    now = time.time()
-    if not force and _pt_cache['pt'] and now - _pt_cache['at'] < 600:
-        return _pt_cache['pt']
-    clients = _lcu_client_presence(now)
-    retry_after = LCU_RUNNING_NEG_TTL if clients else NEG_TTL
-    if not force and now - _pt_cache['neg_at'] < retry_after:
-        return None                  # 客户端存在时较快重试，缺失或未知时维持低开销
+def _registered_endpoint(pair):
+    """Standard LCU registration for one verified local parent + UX pair only.
+
+    Never scan paths, consult environment/configuration, or log file contents.
+    A missing, stale, replaced or inaccessible registration is a normal miss.
+    """
+    if not pair or os.name != 'nt':
+        return None
+    import ctypes
+    from league_draft_log import _client_path
+    pid, ux = pair
     try:
-        out = subprocess.run(
-            ['powershell', '-NoProfile', '-Command',
-             "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
-             "| Select-Object -ExpandProperty CommandLine"],
+        info = _client_path(pid, with_start=True)
+        ui = _client_path(ux)
+        if not info or not ui:
+            return None
+        exe, born = info
+        if (exe.name.lower() != 'leagueclient.exe' or ui.name.lower() != 'leagueclientux.exe'
+                or exe.parent != ui.parent or not exe.is_absolute()
+                or not re.fullmatch('[a-zA-Z]:', exe.drive)
+                or ctypes.windll.kernel32.GetDriveTypeW(exe.anchor) != 3
+                or exe.parent.resolve(strict=True) != exe.parent):
+            return None
+        path = exe.with_name('lockfile')
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or before.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or before.st_mtime_ns < born or not 1 <= before.st_size <= 512):
+            return None
+        with path.open('rb') as stream:
+            if not os.path.samestat(before, os.fstat(stream.fileno())):
+                return None
+            record = stream.read(513)
+        after = path.lstat()
+        if (len(record) != before.st_size or before.st_mtime_ns != after.st_mtime_ns
+                or not os.path.samestat(before, after)):
+            return None
+        match = re.fullmatch(rb'LeagueClient:(\d{1,10}):([1-9]\d{0,4}):([\w-]{1,256}):https(?:\r?\n)?', record)
+        if match and match[1] == str(pid).encode() and 1024 <= int(match[2]) <= 65535:
+            return match[2].decode('ascii'), match[3].decode('ascii')
+    except (OSError, ValueError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
+def _system_powershell():
+    # Even for a Windows-authorized launch, never search the working directory
+    # or a user-controlled PATH for the system command interpreter.
+    if os.name != 'nt':
+        raise OSError('Windows required')
+    import ctypes
+    folder = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(folder, len(folder))
+    if not 0 < length < len(folder):
+        raise OSError('System directory unavailable')
+    return os.path.join(folder.value, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+
+
+def _discover_endpoint(pair=None, *, registration_only=False):
+    """Only the calling state thread may update the cache."""
+    if registration_only:
+        registered = _registered_endpoint(pair)
+        return registered, 'discovery_registered' if registered else 'registration_missing'
+    try:
+        result = subprocess.run(
+            [_system_powershell(), '-NoProfile', '-NonInteractive', '-Command',
+             "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+             "try { $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId; "
+             "$p = @(Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe' AND SessionId=$sid\" -ErrorAction Stop); "
+             "if ($p.Count -eq 0) { exit 40 }; if ($p.Count -ne 1) { exit 41 }; "
+             "if (-not $p[0].CommandLine) { exit 42 }; $p[0].CommandLine } "
+             "catch { if ($_.CategoryInfo.Category -eq 'PermissionDenied') { exit 43 }; exit 44 }"],
             # Localized PowerShell diagnostics can use a different code page.
             # Only the ASCII option names and values are consumed.
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             encoding='utf-8', errors='replace', timeout=5,
-            creationflags=_NO_WINDOW).stdout or ''
-    except Exception:
-        # A failed five-second discovery already exceeds the two-second
-        # retry gap. Start the gap on completion so log polling still runs.
-        _pt_cache['neg_at'] = time.time()
-        return _pt_cache['pt']
-    m = re.search(r'--app-port=(\d+)', out)
-    n = re.search(r'--remoting-auth-token=([\w-]+)', out)
-    if not (m and n):
-        _pt_cache['neg_at'] = time.time()
+            creationflags=_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return None, 'discovery_timeout'
+    except PermissionError:
+        return None, 'discovery_denied'
+    except (OSError, subprocess.SubprocessError):
+        return None, 'discovery_failed'
+    rc = getattr(result, 'returncode', 0)
+    if rc == 42 and pair:
+        registered = _registered_endpoint(pair)
+        if registered:
+            return registered, 'discovery_registered'
+    if type(rc) is int and rc != 0:
+        return None, {40: 'discovery_no_client', 41: 'discovery_multiple',
+                      42: 'discovery_no_arguments', 43: 'discovery_denied'}.get(rc, 'discovery_failed')
+    # Never pair the port from one client with another client's token.
+    rows = [line for line in (result.stdout or '').splitlines() if line.strip()]
+    if len(rows) != 1:
+        return None, 'discovery_unavailable'
+    if rows[0].count('--app-port=') != 1 or rows[0].count('--remoting-auth-token=') != 1:
+        return None, 'discovery_incomplete'
+    m = re.search(r'(?:^|[\s"])--app-port=(\d{1,5})(?=[\s"]|$)', rows[0])
+    n = re.search(r'(?:^|[\s"])--remoting-auth-token=([\w-]+)(?=[\s"]|$)', rows[0])
+    if not (m and n and 0 < int(m.group(1)) <= 65535):
+        return None, 'discovery_incomplete'
+    return (m.group(1), n.group(1)), 'discovery_ready'
+
+
+def lcu_port_token(force=False):
+    """从 LeagueClientUx.exe 取同一客户端的 (port, token)。只在内存保留，不写日志。"""
+    now = time.time()
+    pool = _pt_cache.get('lookup_pool')
+    if pool is not None or 'endpoint_owner' in _pt_cache:
+        clients = _lcu_client_presence(now)
+        if clients and len(clients) != 1:
+            _record_lcu('discovery_multiple')
+            return None
+    age = now - _pt_cache['at']
+    cached = _pt_cache['pt'] if not force and 0 <= age < 600 else None
+    if cached and (age < 590 or pool is None):
+        return cached
+    clients = _lcu_client_presence(now)
+    if clients and len(clients) != 1:
+        _record_lcu('discovery_multiple')
         return None
-    discovered = (m.group(1), n.group(1))
+    retry_in = _pt_cache.get('rediscover_after', 0.) - now
+    if not force and 0 < retry_in <= 4 * LCU_REFUSED_REDISCOVER_INTERVAL:
+        if not _pt_cache.pop('retry_on_draft', False):
+            return None
+    pair = None
+    pending = _pt_cache.get('discovery')
+    if pending is not None:
+        owner, job = pending
+        if not job.done():
+            return cached
+        _pt_cache.pop('discovery')
+        pair = _pt_cache.pop('pending_pair', None)
+        _pt_cache.pop('process_probe_at', None)
+        clients = _lcu_client_presence(now)
+        if owner != clients or (pair and pair != _pt_cache.get('client_pair')):
+            _record_lcu('discovery_client_changed')
+            return None
+        discovered, outcome = job.result()
+    else:
+        attempts = _pt_cache.get('discovery_failures', 0)
+        retry_after = (min(NEG_TTL, LCU_RUNNING_NEG_TTL * (2 ** min(4, max(0, attempts - 1))))
+                       if clients else NEG_TTL)
+        # A transition into a real draft is worth one early attempt, not
+        # another discovery on every subsequent read of that same phase.
+        if clients and _pt_cache.get('log_phase') == 'ChampSelect' and not _pt_cache.get('draft_lookup'):
+            retry_after = LCU_RUNNING_NEG_TTL
+        new_phase = _pt_cache.get('retry_on_draft') and _pt_cache.get('empty_arguments')
+        if not force and not new_phase and 0 <= now - _pt_cache['neg_at'] < retry_after:
+            return cached
+        if pool is not None:
+            if clients == ():
+                return None  # No UX process in a successful Windows snapshot.
+            _pt_cache['draft_lookup'] = _pt_cache.get('log_phase') == 'ChampSelect'
+            # Only the managed worker has both a verified snapshot before
+            # discovery and a second one before accepting the result.
+            pair = _pt_cache.get('client_pair')
+            _pt_cache['pending_pair'] = pair
+            blank = _pt_cache.get('empty_arguments')
+            # Suppress a repeated CIM miss only with fresh phase evidence
+            # from this exact pair. No fresh log means normal retry timing.
+            if (pair and blank and blank[0] == pair and blank[1] >= 2
+                    and _client_log.owner == pair and _client_log.phase_event
+                    and _client_log.phase_event == _pt_cache.get('log_phase')
+                    and 0 <= now - blank[2] < 60. and not force and not _pt_cache.get('retry_on_draft')):
+                job = pool.submit(_discover_endpoint, pair, registration_only=True)
+            else:
+                job = pool.submit(_discover_endpoint, pair)
+            _pt_cache['discovery'] = clients, job
+            return cached
+        discovered, outcome = _discover_endpoint()
+    _record_lcu(outcome)
+    if outcome == 'discovery_no_arguments' and pair:
+        blank = _pt_cache.get('empty_arguments')
+        _pt_cache['empty_arguments'] = (pair, 2 if blank and blank[0] == pair else 1, now)
+    elif outcome != 'registration_missing':
+        _pt_cache.pop('empty_arguments', None)
+    if discovered is None:
+        # A slow discovery already exceeds the retry gap. Count from completion.
+        _pt_cache['neg_at'] = time.time()
+        _pt_cache['discovery_failures'] = min(5, _pt_cache.get('discovery_failures', 0) + 1)
+        return cached
     if discovered != _pt_cache['pt']:
+        if _pt_cache.get('route_port') != discovered[0]:
+            _pt_cache.pop('route_pauses', None)
+        _pt_cache['route_port'] = discovered[0]
+        _pt_cache.pop('phase_disconnect_port', None)
+        _pt_cache.pop('session_disconnect_port', None)
+        _clear_phase_errors()
         _forget_draft()
     _pt_cache['pt'] = discovered
+    _pt_cache['registration_owner'] = pair if outcome == 'discovery_registered' else None
+    _pt_cache['endpoint_owner'] = clients or None
     _pt_cache['neg_at'] = 0.0
+    _pt_cache.pop('discovery_failures', None)
     _pt_cache['at'] = time.time()
     return _pt_cache['pt']
 
@@ -203,7 +496,23 @@ _DRAFT_CLEAR = _PREGAME + ('None', 'TerminatedInError', 'EndOfGame', 'PreEndOfGa
 
 def _forget_draft(phase=None):
     _draft.update(data=None, at=0.0, phase=phase)
+    _draft.pop('queue_id', None)
+    _draft.pop('launch_veto', None)
     _champ.update(id=None, name=None, at=0.0)
+    _champ.pop('launch_checked', None)
+
+
+def _clear_endpoint_errors(stage=None):
+    if stage is not None:
+        _pt_cache.pop(stage + '_disconnect_port', None)
+    if stage is None or stage == _pt_cache.get('refused_stage'):
+        for key in ('refused_stage', 'refused_port', 'refused_count', 'rediscover_after'):
+            _pt_cache.pop(key, None)
+
+
+def _clear_phase_errors():
+    _pt_cache.pop('phase_retry', None)
+    _pt_cache.pop('phase_failures', None)
 
 
 def _endpoint_failure(port, error, now, stage):
@@ -220,15 +529,31 @@ def _endpoint_failure(port, error, now, stage):
                isinstance(reason, OSError) and
                (reason.errno in (errno.ECONNREFUSED, 10061) or getattr(reason, 'winerror', None) == 10061))
     unauthorized = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
-    if not (refused or unauthorized or repeated_timeout):
+    # Discard a stale loopback connection only after two consecutive losses
+    # on the same required route. A final launch check is optional.
+    required = stage == 'phase' or (stage == 'session' and _pt_cache.get('phase') == 'ChampSelect')
+    lost = (required and not isinstance(error, urllib.error.HTTPError) and
+            isinstance(reason, OSError) and
+            (isinstance(reason, (ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected))
+             or reason.errno in (errno.ECONNRESET, errno.ECONNABORTED, 10053, 10054)
+             or getattr(reason, 'winerror', None) in (10053, 10054)))
+    lost_key = stage + '_disconnect_port'
+    repeated_loss = _pt_cache.pop(lost_key, None) == port and lost
+    if lost and not repeated_loss:
+        _pt_cache[lost_key] = port
+    if not (refused or unauthorized or repeated_timeout or repeated_loss):
         return
+    if repeated_loss:
+        _record_lcu(stage + '_repeated_disconnect')
     _forget_draft()
     _pt_cache['phase'] = None
-    if (port != _pt_cache.get('refused_port') or
-            now - _pt_cache.get('refused_at', 0.0) >= LCU_REFUSED_REDISCOVER_INTERVAL):
-        # Preserve the negative-cache throttle when no client is running, but
-        # an earlier negative result must not suppress this first rediscovery.
-        _pt_cache.update(pt=None, at=0.0, neg_at=0.0, refused_port=port, refused_at=now)
+    # Always revoke the endpoint. A wait expiring is not evidence the port
+    # recovered. Retry once immediately, then wait 5/10/20 s until success.
+    repeated = port == _pt_cache.get('refused_port') and stage == _pt_cache.get('refused_stage')
+    count = min(4, 1 + _pt_cache.get('refused_count', 0)) if repeated else 1
+    delay = LCU_REFUSED_REDISCOVER_INTERVAL * 2 ** (count - 2) if count > 1 else 0.
+    _pt_cache.update(pt=None, at=0.0, neg_at=0.0, refused_port=port, refused_stage=stage,
+                     refused_count=count, rediscover_after=now + delay)
 
 
 def _parse_draft(s,initial_choices=None):
@@ -240,20 +565,26 @@ def _parse_draft(s,initial_choices=None):
         cid = m.get('championId')
         try:
             cid = int(cid) if cid else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             cid = None
         item = {'cellId': m.get('cellId'), 'championId': cid if cid and cid > 0 else None,
                 'isSelf': has_local_cell and type(m.get('cellId')) is int and m['cellId'] == cell}
         if item['isSelf']:
+            if me is not None:
+                raise ValueError('ambiguous local player')
             me = item
         team.append(item)
+    # Both renderers consume a compact, ordered list. Never shift the next
+    # hero into a broken slot. Retain the team and retry on the next session.
+    slots = s.get('benchChampions')
     bench = []
-    for b in s.get('benchChampions') or []:
-        try:
-            if b.get('championId'):
-                bench.append(int(b['championId']))
-        except (TypeError, ValueError):
-            pass
+    for b in slots if isinstance(slots, list) else ():
+        cid = b.get('championId') if isinstance(b, dict) else None
+        if type(cid) is not int or not 0 < cid < 2**31 or cid in bench:
+            _record_lcu('bench_incomplete')
+            bench = []
+            break
+        bench.append(cid)
     result={'selfChampionId': (me or {}).get('championId'), 'bench': bench, 'team': team}
     if any(isinstance(enemy,dict) and enemy.get('championId') for enemy in s.get('theirTeam') or []):
         result['opponentsVisible'] = True
@@ -316,14 +647,21 @@ def validate_initial_choices(value):
 
 def _kiwi_evidence(*records):
     """True only for explicit mode or a verified queue, False for a conflict."""
-    explicit = any(isinstance(r, dict) and r.get('gameMode') == 'KIWI' for r in records)
     confirmed = False
-    queue_id = None
+    queue_id = custom = None
     for record in records:
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or ordinary_aram(record):
             return False
         if any(record.get(key) for key in ('isSpectating', 'isSpectator', 'isCoopVsAI', 'isTutorial')):
             return False
+        try:
+            value = custom_game_flag(record)
+        except ValueError:
+            return False
+        if value is not None:
+            if custom is not None and custom is not value:
+                return False
+            custom = value
         mode = record.get('gameMode')
         qid = record.get('queueId')
         if mode is not None:
@@ -334,19 +672,15 @@ def _kiwi_evidence(*records):
             if type(qid) is not int or qid < 0 or (queue_id is not None and qid != queue_id):
                 return False
             queue_id = qid
-            if qid not in KIWI_QUEUE_IDS:
-                # Only an explicit gameMode on this session can confirm a new queue.
-                if not explicit:
-                    return None
-                continue
-            custom = record.get('isCustomGame', record.get('isCustom'))
-            if custom is not None and custom is not (qid == 3270):
-                return False
-            confirmed = True
+    # The mode, queue ID and custom flag can be on different records.
+    if queue_id in KIWI_QUEUE_IDS:
+        if custom is not None and custom is not (queue_id == 3270):
+            return False
+        confirmed = True
     return True if confirmed else None
 
 
-def _flow_kiwi(session, phases):
+def _flow_kiwi(session, phases, *, selection=None):
     if not isinstance(session, dict) or session.get('phase') not in phases:
         return False
     data = session.get('gameData')
@@ -355,8 +689,13 @@ def _flow_kiwi(session, phases):
     queue = data.get('queue', {})
     if not isinstance(queue, dict):
         return False
-    return _kiwi_evidence(session, data, queue, {'queueId': queue.get('id'),
-                                                   'isCustom': queue.get('isCustom')})
+    records = (session, data, queue, {'queueId': queue.get('id')})
+    if selection is not None:
+        # A future queue still requires a matching ID in this flow response.
+        if selection.get('queueId') is not None and not any(r.get('queueId') is not None for r in records):
+            return False
+        records += (selection,)
+    return _kiwi_evidence(*records)
 
 
 def _gameflow_session(timeout=.6):
@@ -368,13 +707,20 @@ def _gameflow_session(timeout=.6):
     req = urllib.request.Request(f'https://127.0.0.1:{port}/lol-gameflow/v1/session',
                                  headers={'Authorization': 'Basic ' + auth})
     try:
-        with _OPENER.open(_local(req), timeout=timeout) as response:
-            return json.load(response)
-    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
+        return _lcu_json('flow', req, timeout)
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, RecursionError) as error:
+        _record_lcu('flow_' + _lcu_error(error))
         return None
 
 
-def lcu_draft(min_gap=1.0, timeout=1.0):
+def _launch_draft(phase):
+    """Use only the session already checked for this launch; never poll again."""
+    if phase == 'GameStart':
+        _draft['phase'] = phase
+    return _draft['data']
+
+
+def lcu_draft(min_gap=1.0, timeout=1.0, *, require_kiwi=False):
     """选人阶段的整份 draft：本人已选 + 替补席 + 队友(只留 cellId/championId)。
 
     一次响应复用：同一个 min_gap 窗口内多次调用只发一次请求。
@@ -385,12 +731,9 @@ def lcu_draft(min_gap=1.0, timeout=1.0):
     if ph in _DRAFT_CLEAR:
         _forget_draft(ph)
         return None
-    if ph == 'GameStart':
-        _draft['phase'] = ph
-        return _draft['data']
     if ph != 'ChampSelect':
-        return _draft['data']
-    if _draft['data'] is not None and now - _draft['at'] < min_gap:
+        return _launch_draft(ph)
+    if _draft['data'] is not None and 0 <= now - _draft['at'] < min_gap:
         return _draft['data']
     pt = lcu_port_token()
     if not pt:
@@ -402,33 +745,41 @@ def lcu_draft(min_gap=1.0, timeout=1.0):
         f'https://127.0.0.1:{port}/lol-champ-select/v1/session',
         headers={'Authorization': 'Basic ' + auth})
     try:
-        with _OPENER.open(_local(req), timeout=timeout) as r:
-            raw = json.load(r)
+        raw = _lcu_json('session', req, timeout)
         parsed = _parse_draft(raw)
         _pt_cache.pop('session_timeout_port', None)
-    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
+        _clear_endpoint_errors('session')
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, RecursionError, OverflowError) as e:
+        _record_lcu('session_' + _lcu_error(e))
         _endpoint_failure(port, e, now, 'session')
         # A missing or malformed session cannot confirm the previously
         # observed player, even if gameflow is still in ChampSelect.
         _forget_draft()
         return None
-    if parsed.get('initialSelectionPending'):
+    confirmed = _kiwi_evidence(raw)
+    if require_kiwi and confirmed is None:
+        # Queue id alone cannot cache a negative verdict across a custom
+        # mode change. Resolve ambiguous sessions using this tick's flow.
+        flow = _gameflow_session(timeout=_OPTIONAL_TIMEOUT)
+        confirmed = _flow_kiwi(flow, ('ChampSelect',), selection=raw) if flow is not None else None
+    # Keep the extra request strictly inside the local player's pending draft.
+    if (parsed.get('initialSelectionPending') and (not require_kiwi or confirmed is True)
+            and sum(m.get('isSelf') is True for m in parsed['team']) == 1):
         # The initial ARAM Champion Cards are a distinct API, not bench heroes
         # or the temporarily assigned champion behind the selection modal.
         try:
             req=urllib.request.Request(f'https://127.0.0.1:{port}/lol-lobby-team-builder/champ-select/v1/subset-champion-list',
                     headers={'Authorization':'Basic '+auth})
-            with _OPENER.open(_local(req),timeout=timeout) as response:choices=json.load(response)
-            parsed=_parse_draft(raw,choices)
-            _pt_cache.pop('choices_timeout_port', None)
-        except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
-            _endpoint_failure(port, e, now, 'choices')
-            # Keep a truthful pending state instead of the background hero.
+            parsed['initialChoices'] = validate_initial_choices(
+                _lcu_json('choices', req, min(timeout, _OPTIONAL_TIMEOUT)))
+            _record_lcu('choices_ready' if parsed['initialChoices'] else 'choices_missing')
+        except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, RecursionError) as e:
+            # Optional subset failure cannot invalidate a phase and session
+            # that just succeeded. Retry with the next live pending selection.
+            _record_lcu('choices_' + _lcu_error(e))
     # Preserve only the verdict. Never store the raw session or player IDs.
-    parsed['kiwiConfirmed'] = _kiwi_evidence(raw)
-    if parsed['kiwiConfirmed'] is None:
-        # Do not publish draft data based on another session's response.
-        parsed['queueId'] = raw.get('queueId')
+    parsed['kiwiConfirmed'] = confirmed
+    _draft['queue_id'] = raw.get('queueId') if type(raw.get('queueId')) is int else None
     _draft['data'], _draft['at'], _draft['phase'] = parsed, now, ph
     return _draft['data']
 
@@ -441,14 +792,19 @@ def lcu_champion(min_gap=1.0, timeout=1.0):
     绝不在新一局复用上一局的英雄。
     """
     now = time.time()
-    if now - _champ['at'] < min_gap:
-        return _champ['id'], _champ['name']
-    _champ['at'] = now
     ph = lcu_phase()
+    if ph != 'GameStart':
+        _champ.pop('launch_checked', None)
     if ph in _DRAFT_CLEAR:
         _forget_draft(ph)
         return None, None
     if ph not in ('ChampSelect', 'GameStart'):
+        return _champ['id'], _champ['name']
+    entering = ph == 'GameStart' and _draft.get('phase') == 'ChampSelect'
+    if not entering and 0 <= now - _champ['at'] < min_gap:
+        return _champ['id'], _champ['name']
+    _champ['at'] = now
+    if ph == 'GameStart' and _champ.get('launch_checked'):
         return _champ['id'], _champ['name']
     pt = lcu_port_token()
     if not pt:
@@ -459,11 +815,43 @@ def lcu_champion(min_gap=1.0, timeout=1.0):
         f'https://127.0.0.1:{port}/lol-champ-select/v1/session',
         headers={'Authorization': 'Basic ' + auth})
     try:
-        with _OPENER.open(_local(req), timeout=timeout) as r:
-            s = json.load(r)
-        cid = _parse_draft(s)['selfChampionId']
+        stage = 'launch' if ph == 'GameStart' else 'champion'
+        s = _lcu_json(stage, req, min(timeout, _OPTIONAL_TIMEOUT) if ph == 'GameStart' else timeout)
+        final = _parse_draft(s)
+        cid = final['selfChampionId']
         _pt_cache.pop('session_timeout_port', None)
-    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
+        _clear_endpoint_errors('session')
+        if ph == 'GameStart':
+            # The last swap and launch can happen between consecutive ticks.
+            # Publish the hero and anonymous team from a single valid session.
+            previous = _draft.get('data') or {}
+            previous_cell = next((m['cellId'] for m in previous.get('team', ()) if m.get('isSelf')), None)
+            cell = next((m['cellId'] for m in final['team'] if m.get('isSelf')), None)
+            qid = _draft.get('queue_id')
+            verdict = _kiwi_evidence(s)
+            conflict = (verdict is False or previous.get('kiwiConfirmed') is False
+                        or (qid is not None and s.get('queueId') not in (None, qid))
+                        or (previous_cell is not None and cell is not None and previous_cell != cell))
+            if conflict or not cid:
+                _forget_draft(ph)
+                _champ.update(at=now, launch_checked=conflict)
+                _draft['launch_veto'] = conflict
+                return None, None
+            # Missing mode evidence must still be confirmed by gameflow
+            # before a loading row is released to the renderer.
+            final['kiwiConfirmed'] = verdict
+            _draft.update(data=final, at=now, phase=ph,
+                          queue_id=s['queueId'] if s.get('queueId') is not None else qid)
+            _champ['launch_checked'] = True
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, RecursionError, OverflowError) as e:
+        _record_lcu(stage + '_' + _lcu_error(e))
+        if ph == 'GameStart' and (isinstance(e, (ValueError, TypeError, AttributeError, RecursionError, OverflowError))
+                                  or (_draft.get('data') or {}).get('initialSelectionPending')):
+            _forget_draft(ph)
+            _champ['at'] = now
+        if ph == 'GameStart' and isinstance(e, urllib.error.HTTPError) and e.code in (404, 410):
+            # Selection is closed. The live feed supplies the next authority.
+            _champ['launch_checked'] = True
         _endpoint_failure(port, e, now, 'session')
         return _champ['id'], _champ['name']
     if not cid:
@@ -479,15 +867,52 @@ def lcu_champion(min_gap=1.0, timeout=1.0):
     return _champ['id'], _champ['name']
 
 
-def lcu_phase(min_gap=2.0, timeout=1.0):
+def _detector_lobby(phase, now):
+    # Only defer initial scanner imports. A log hint never grants permission
+    # to restart the app or to display game data.
+    cache = _pt_cache
+    ids = cache.get('process_probe_ids') or ()
+    age = now - cache.get('process_probe_at', float('-inf'))
+    if (cache.get('game_process') is not False or len(ids) != 1
+            or not 0 <= age < LCU_PROCESS_PROBE_INTERVAL):
+        return False
+    if phase == 'Lobby':
+        return True
+    # DraftLog.poll clears the phase on missing, replaced or stale logs.
+    # Require the verified process pair, not just a matching UX PID.
+    pair = cache.get('client_pair')
+    return bool(phase is None and cache.get('log_phase') == 'Lobby'
+                and pair and pair[1] == ids[0] and pair == _client_log.owner
+                and _client_log.path is not None and _client_log.phase == 'Lobby')
+
+
+def _restart_idle(now):
+    # A broad lobby indicator can include matchmaking and ready checks.
+    # Require a recent direct reply for this exact client, never a log hint.
+    cache = _pt_cache
+    pair = cache.get('client_pair')
+    return bool(cache.get('phase') in ('None', 'Lobby') and pair
+                and cache.get('game_process') is False
+                and set(cache.get('process_probe_ids') or ()) == {pair[1]}
+                and 0 <= now - cache.get('process_probe_at', 0.) < LCU_PROCESS_PROBE_INTERVAL
+                and 0 <= now - cache.get('phase_at', 0.) < _PHASE_CACHE)
+
+
+def lcu_phase(min_gap=_PHASE_CACHE, timeout=1.0):
     """当前 gameflow 阶段 (ChampSelect/GameStart/InProgress/...)，取不到返回 None。"""
     now = time.time()
-    if now - _pt_cache['phase_at'] < min_gap:
+    if 0 <= now - _pt_cache['phase_at'] < min_gap:
         return _pt_cache['phase']
     _pt_cache['phase_at'] = now
     pt = lcu_port_token()
     if not pt:
         _pt_cache['phase'] = None
+        return None
+    # A newly observed draft or ready check gets one early retry. An
+    # unchanged log tail must not defeat backoff on every subsequent tick.
+    wait = _pt_cache.get('phase_retry', 0.) - now
+    if 0 < wait <= 5. and not _pt_cache.pop('retry_on_draft', False):
+        _record_lcu('phase_backoff')
         return None
     port, token = pt
     auth = base64.b64encode(f'riot:{token}'.encode()).decode()
@@ -495,14 +920,33 @@ def lcu_phase(min_gap=2.0, timeout=1.0):
         f'https://127.0.0.1:{port}/lol-gameflow/v1/gameflow-phase',
         headers={'Authorization': 'Basic ' + auth})
     try:
-        with _OPENER.open(_local(req), timeout=timeout) as r:
-            _pt_cache['phase'] = json.load(r)
+        phase = _lcu_json('phase', req, timeout)
+        if not isinstance(phase, str) or not phase:
+            raise ValueError('invalid phase')
+        if phase == 'ChampSelect' and _draft.get('launch_veto'):
+            # The prior launch was rejected. A fresh selection still has to
+            # prove its own mode, but must not inherit that launch's veto.
+            _forget_draft()
+        if phase == 'GameStart' and _pt_cache.get('phase') == 'InProgress':
+            _forget_draft()
+        _pt_cache['phase'] = phase
         _pt_cache.pop('phase_timeout_port', None)
+        _clear_endpoint_errors('phase')
+        _clear_phase_errors()
         if _pt_cache['phase'] in _DRAFT_CLEAR:
             _forget_draft(_pt_cache['phase'])
     except Exception as e:
+        _record_lcu('phase_' + _lcu_error(e))
         _pt_cache['phase'] = None
         _endpoint_failure(port, e, now, 'phase')
+        if (_pt_cache.get('pt') is None or isinstance(e, _ReadDeferred)
+                or isinstance(e, urllib.error.HTTPError) and e.code in (429, 503)):
+            _clear_phase_errors()  # discovery or a route-specific pause already controls the retry
+        else:
+            n = min(5, _pt_cache.get('phase_failures', 0) + 1)
+            _pt_cache['phase_failures'] = n
+            if n >= 2:
+                _pt_cache['phase_retry'] = time.time() + min(5., 2. ** (n - 2))
     return _pt_cache['phase']
 
 
@@ -577,13 +1021,66 @@ def _local(u):
     return u
 
 
-def fetch(url=URL, timeout=1.2):
+def _feed_error(exc):
+    reason = getattr(exc, 'reason', exc)
+    if isinstance(reason, TimeoutError):
+        return 'timeout'
+    if isinstance(reason, ConnectionRefusedError) or getattr(reason, 'errno', None) in (errno.ECONNREFUSED, 10061):
+        return 'refused'
+    if isinstance(exc, urllib.error.HTTPError):
+        return 'http_' + str(exc.code) if exc.code in (429, 503) else 'http_error'
+    if isinstance(exc, (ValueError, RecursionError)):
+        return 'invalid_response'
+    return 'transport_error'
+
+
+def _read_local_json(url, timeout):
+    try:
+        response = _OPENER.open(_local(url), timeout=timeout)
+    except urllib.error.HTTPError as error:
+        # HTTPError owns the response stream, before the context manager starts.
+        try:
+            error.close()
+        except (OSError, http.client.HTTPException):
+            pass  # Preserve the original status for backoff and diagnostics.
+        raise
+    with response as stream:
+        return json.load(stream)
+
+
+def fetch(url=URL, timeout=1.2, *, health=None):
     """读一次实时数据。拿不到返回 None（不抛异常，调用方只关心有没有）。"""
     try:
-        with _OPENER.open(_local(url), timeout=timeout) as r:
-            return json.load(r)
-    except Exception:
+        data = _read_local_json(url, timeout)
+        pause = getattr(health, 'read_pause', None)
+        if pause is not None:
+            pause.clear()
+        return data
+    except Exception as exc:
+        if health is not None:
+            health.error = _feed_error(exc)
+            pause = getattr(health, 'read_pause', None)
+            if pause is not None:
+                pause.failed(exc)
+                if not health.seen:
+                    # An initial wait is not evidence of a disconnect. Keep
+                    # its transport category separate from failures after
+                    # the first good sample, without logging request details.
+                    if health.error in ('http_429', 'http_503'):
+                        health.metrics.count('game_api_' + health.error)
+                    else:
+                        cause = getattr(exc, 'reason', exc)
+                        tag = ('tls' if isinstance(cause, ssl.SSLError) else
+                               'reset' if isinstance(cause, ConnectionResetError) else
+                               _lcu_error(exc))
+                        health.metrics.count('game_api_initial_' + tag)
         return None
+
+
+def _finite_number(value):
+    # Very large JSON integers overflow math.isfinite() and round(float(...)).
+    return ((type(value) is int and value.bit_length() <= 63) or
+            (type(value) is float and math.isfinite(value)))
 
 
 def _live_packet(raw):
@@ -591,39 +1088,101 @@ def _live_packet(raw):
     # Accept zero during loading, even before the local player is available.
     if not isinstance(raw, dict) or not isinstance(raw.get('gameData'), dict):
         return False
-    clock = raw['gameData'].get('gameTime')
-    return (type(clock) in (int, float) and math.isfinite(clock)
-            and isinstance(raw.get('activePlayer') or {}, dict)
-            and isinstance(raw.get('allPlayers') or [], list)
-            and all(isinstance(p, dict) for p in raw.get('allPlayers') or []))
+    game = raw['gameData']
+    active, players = raw.get('activePlayer'), raw.get('allPlayers')
+    if (not _finite_number(game.get('gameTime'))
+            or (game.get('gameMode') is not None and not isinstance(game['gameMode'], str))
+            or (players is not None and not isinstance(players, list))):
+        return False
+    return ((active is None or _valid_local_player(active)) and
+            all(isinstance(p, dict) for p in players or ()))
 
 
-def fetch_player(timeout=.35):
-    """Use the same direct loopback transport for the detector and advisor."""
-    raw = fetch(timeout=timeout)
+def _valid_local_player(player):
+    """Only the active player and matched local row supply live gameplay state."""
+    if not isinstance(player, dict):
+        return False
+    for key in ('riotId', 'summonerName', 'riotIdGameName', 'riotIdTagLine',
+                'rawChampionName', 'championName'):
+        if player.get(key) is not None and not isinstance(player[key], str):
+            return False
+    return ((player.get('level') is None or type(player['level']) is int)
+            and (player.get('isDead') is None or type(player['isDead']) is bool)
+            and (player.get('respawnTimer') is None or _finite_number(player['respawnTimer'])))
+
+
+def live_mode(raw):
+    game = raw['gameData']
+    mode = game.get('gameMode')
+    if mode == 'KIWI' and _kiwi_evidence(game, raw) is not True:
+        return None
+    return mode
+
+
+def fetch_player(timeout=.35, *, health=None):
+    """Direct loopback transport for standalone detector and advisor tools."""
+    raw = fetch(timeout=timeout, health=health)
+    return _player_packet(raw, health)
+
+
+def _matched_packet(raw):
+    """One validation and one identity match per packet, including during loading."""
     if not _live_packet(raw):
         return None, None
-    riot_id = (raw.get('activePlayer') or {}).get('riotId')
-    if isinstance(riot_id, str) and riot_id:
-        for player in raw.get('allPlayers') or ():
-            if player.get('riotId') == riot_id:
-                return raw, player
+    player = _local_player(raw)
+    if player is not None:
+        if not _valid_local_player(player):
+            return None, None
+        # Only fill absent facts from the *same* packet's active player, and
+        # only after an unambiguous match. Never fabricate an alive/zero timer.
+        active = raw.get('activePlayer') or {}
+        if (player.get('level') is None or player.get('isDead') is None
+                or player.get('respawnTimer') is None):
+            missing = {key: active[key] for key in ('level', 'isDead', 'respawnTimer')
+                       if player.get(key) is None and active.get(key) is not None}
+            if missing:
+                player = dict(player, **missing)
+    return raw, player
+
+
+def _player_packet(raw, health=None):
+    packet, player = _matched_packet(raw)
+    if player is not None:
+        return packet, player
+    if packet is not None and health is not None:
+        health.error = 'player_unavailable'
     return None, None
 
 
-def _identity(p):
-    """一个玩家可用于比对的全部身份串（不含账号密码，只有公开的召唤师信息）。"""
-    ids = set()
-    for k in ('riotId', 'summonerName'):
-        v = p.get(k)
-        if v:
-            ids.add(v)
-    # 「名字#TAG」拼一份，防止某些版本只给分段字段；
-    # 只用裸的 riotIdGameName 会把同名不同标签的陌生人认成自己，所以不单独放进去。
-    gn, tl = p.get('riotIdGameName'), p.get('riotIdTagLine')
-    if gn and tl:
-        ids.add(f'{gn}#{tl}')
-    return ids
+def _riot_identity(p):
+    direct = p.get('riotId')
+    name, tag = p.get('riotIdGameName'), p.get('riotIdTagLine')
+    if isinstance(name, str) and name and isinstance(tag, str) and tag:
+        split = f'{name}#{tag}'
+        if direct and direct != split:
+            return None  # Contradictory fields must not fall back to a name.
+        return split
+    return direct if isinstance(direct, str) else ''
+
+
+def _local_player(raw):
+    """Match the same unique player for status, inventory and shared feed."""
+    active = raw.get('activePlayer') or {}
+    identity = _riot_identity(active)
+    name = active.get('summonerName')
+    if identity is None or (not identity and not name):
+        return None
+    match = None
+    for row in raw.get('allPlayers') or ():
+        if identity:
+            if _riot_identity(row) != identity:
+                continue
+        elif row.get('summonerName') != name or _riot_identity(row) is None:
+            continue
+        if match is not None:
+            return None
+        match = row
+    return match
 
 
 def _champion_key(me):
@@ -633,8 +1192,8 @@ def _champion_key(me):
     `game_character_displayname_Smolder`；用后者做英文键，再用中文名反查兜底。
     """
     _refresh_champions()
-    raw = (me or {}).get('rawChampionName') or ''
-    en = raw.split('_')[-1] if raw else ''
+    raw = (me or {}).get('rawChampionName')
+    en = raw.split('_')[-1] if isinstance(raw, str) else ''
     if en in CHAMPS:
         return en, CHAMPS[en]['zh'], CHAMPS[en]['id']
     def alias(value):
@@ -644,7 +1203,9 @@ def _champion_key(me):
         if len(matches)==1:
             key,meta=matches[0]
             return key,meta['zh'],meta['id']
-    cn = (me or {}).get('championName') or ''
+    cn = (me or {}).get('championName')
+    if not isinstance(cn, str):
+        cn = ''
     if cn in CHAMPS:                       # 英文客户端
         return cn, CHAMPS[cn]['zh'], CHAMPS[cn]['id']
     if cn:
@@ -678,7 +1239,7 @@ def _held_coverage(active, me):
     """海克斯清单的可得性说明（只报事实，不猜）。
 
     2999 的 activePlayer.fullRunes 实测是空对象 {}，allPlayers[].runes 为 null，
-    events 里也没有海克斯相关事件，因此**没有任何字段能给出「本局已选 4 张」**。
+    当时的 events 中也未观察到海克斯事件。目前无已验证的完整强化列表来源。
     即使 fullRunes 将来有内容，那也是常规符文（基石/系别/碎片），不是海克斯强化，
     不能当已选强化用。所以 complete 恒为 False，直到有别的可信来源。
     """
@@ -686,7 +1247,7 @@ def _held_coverage(active, me):
     fr_empty = not (isinstance(fr, dict) and any(fr.values()))
     pr = (me or {}).get('runes')
     return {'complete': False, 'known': [], 'source': 'lcu2999',
-            'evidence': 'activePlayer.fullRunes=%s; allPlayers[].runes=%s; 2999 无 augment 字段'
+            'evidence': 'activePlayer.fullRunes=%s; allPlayers[].runes=%s; 未验证完整海克斯列表'
                         % ('{}' if fr_empty else 'non-empty(常规符文, 非海克斯)', 'null' if pr is None else 'set')}
 
 
@@ -769,24 +1330,19 @@ def sample_of(raw):
     去 allPlayers 里严格比对；**匹配不到就是 unknown，绝不拿 allPlayers[0] 冒充本人**。
     英雄：activePlayer 不带 championName，所以取本人那条的 rawChampionName 解析。
     """
-    if not _live_packet(raw):
+    return _sample_from_match(*_matched_packet(raw))
+
+
+def _sample_from_match(raw, me):
+    if raw is None:
         return None
     active = raw.get('activePlayer') or {}
     players = raw.get('allPlayers') or []
-    mine = _identity(active)
-    me = None
-    if mine:
-        for p in players:
-            if _identity(p) & mine:
-                me = p
-                break
     # 匹配不到就是 unknown（不退回第一个玩家）
     me = me or {}
 
     game = raw.get('gameData') or {}
-    mode = game.get('gameMode')
-    if mode == 'KIWI' and _kiwi_evidence(game, raw) is not True:
-        mode = None
+    mode = live_mode(raw)
     champ_en, champ_zh, champ_id = _champion_key(me)
     level = me.get('level') or active.get('level')
     is_dead = me.get('isDead')
@@ -830,6 +1386,7 @@ class StateMachine:
         """s = sample_of(...) 的结果或 None。返回事件列表 [(kind, payload)]。"""
         events = []
         if s is None and self.phase in (LOADING, WAITING):
+            self._dead_hits = 0
             if self.phase == WAITING and self.state in (IN_GAME, DEATH):
                 return events
             # 2999 还没就绪, 但客户端阶段说对局正在进行: 只标「加载中/等待数据」, 不冒充已识别
@@ -911,6 +1468,23 @@ class StateMachine:
         return events
 
 
+def _poll_draft_log():
+    ux = _lcu_client_presence(time.time())
+    _client_log.poll(_pt_cache.get('league_client_pids'), ux)
+    # A direct veto supersedes the rest of that selection. A newly observed
+    # phase boundary may arrive in the same log read as the next selection.
+    if _client_log.phase in _PREGAME or _client_log.selection_at is not None:
+        _pt_cache.pop('draft_veto', None)
+
+
+def _live_draft_session():
+    # The ordinary log-only reader can attach mid-game. When the API has
+    # already answered, only a new session event can supersede its answer.
+    stamp = _client_log.session_at
+    return (_client_log.kiwi_confirmed and _client_log.draft is not None
+            and stamp is not None and 0 <= time.time() - stamp < 12.)
+
+
 def champ_select_payload(now=None):
     """选人阶段的事件：本人英雄（LCU 的 localPlayerCellId -> myTeam[].championId）。
 
@@ -919,25 +1493,44 @@ def champ_select_payload(now=None):
     # The ordinary two-second gameflow cache can miss most of a short pick.
     # The state worker is independent of foreground focus.
     previous = _pt_cache.get('phase')
+    previous_log = _pt_cache.get('log_phase')
     fast = previous in _PREGAME or previous in (None, 'None', 'ChampSelect')
-    phase = lcu_phase(min_gap=_DRAFT_POLL if fast else 2.0)
+    phase = lcu_phase(min_gap=_DRAFT_POLL if fast else _PHASE_CACHE)
     source = 'lcu-champ-select'
     _pt_cache['log_phase'] = None
+    _pt_cache.pop('retry_on_draft', None)
     if phase == 'ChampSelect':
-        # A later endpoint failure must not revive a pending log-only preview.
-        _client_log.reset()
-        d = lcu_draft(min_gap=_DRAFT_POLL)
+        d = lcu_draft(min_gap=_DRAFT_POLL, require_kiwi=True)
         confirmed = (d or {}).get('kiwiConfirmed')
-        if d and 'kiwiConfirmed' in d and confirmed is None:
-            flow = _gameflow_session(timeout=.25)
-            confirmed = _flow_kiwi(flow, ('ChampSelect',))
-            if confirmed and d.get('queueId') is not None:
-                confirmed = flow['gameData'].get('queue', {}).get('id') == d['queueId']
+        if d is not None:
+            _record_lcu('session_ready' if confirmed is True else
+                        'session_excluded' if confirmed is False else 'session_unconfirmed')
+            # A successful response supersedes any previous log-only reading.
+            _client_log.reset()
+            if confirmed is not None:
+                _pt_cache['draft_veto'] = confirmed is False
+        else:
+            _poll_draft_log()
+            if not _pt_cache.get('draft_veto') and _live_draft_session():
+                d, confirmed = _client_log.draft, True
+                _client_log.shown_hero = d.get('selfChampionId')
+                source = 'client-log-champ-select'
+            else:
+                _client_log.shown_hero = None
+        _pt_cache['draft_require_live'] = True
     elif phase is None:
-        ux = _lcu_client_presence(time.time())
-        _client_log.poll(_pt_cache.get('league_client_pids'), ux)
+        _poll_draft_log()
         _pt_cache['log_phase'] = _client_log.phase
+        if _client_log.phase in ('ReadyCheck', 'ChampSelect') and _client_log.phase != previous_log:
+            _pt_cache['retry_on_draft'] = True
+        if _client_log.phase != 'ChampSelect':
+            _pt_cache.pop('draft_lookup', None)
         if _client_log.phase != 'ChampSelect' or not _client_log.draft:
+            return None
+        preview = _client_log.selection_at is not None and _client_log.draft.get('initialPreview')
+        if _pt_cache.get('draft_veto') or (_pt_cache.get('draft_require_live')
+                                           and not preview and not _live_draft_session()):
+            _client_log.shown_hero = None
             return None
         d = _client_log.draft
         # Structured gameflow queue/session events from this client only.
@@ -945,7 +1538,18 @@ def champ_select_payload(now=None):
         _client_log.shown_hero = d.get('selfChampionId')
         source = 'client-log-champ-select'
     else:
-        _client_log.reset()
+        _pt_cache.pop('draft_veto', None)
+        _pt_cache['draft_require_live'] = True
+        if phase in ('Matchmaking', 'ReadyCheck'):
+            # Establish an offset before selection. No continuous log scanning
+            # when both the phase and session endpoints are working.
+            if previous != phase:
+                _client_log.reset()
+                _poll_draft_log()
+                if _client_log.phase not in _PREGAME:
+                    _client_log._clear_phase()
+        else:
+            _client_log.reset()
         return None
     cid = (d or {}).get('selfChampionId')
     cname = None
@@ -962,7 +1566,15 @@ def champ_select_payload(now=None):
         ps['gameMode'] = 'KIWI'
     if d is not None:
         ps['draft'] = {k: v for k, v in d.items() if k not in ('kiwiConfirmed', 'queueId')}
+        # The subset endpoint can fail independently of a valid selection.
+        # Only ask the existing foreground card reader to inspect visible titles
+        # if the local player's pending selection is unambiguous.
+        if (source == 'lcu-champ-select' and confirmed is True
+                and d.get('initialSelectionPending') and not d.get('initialChoices')
+                and sum(m.get('isSelf') is True for m in d.get('team', ())) == 1):
+            ps['draft']['readInitialTitles'] = True
     _champ.update(id=cid, name=cname, at=ps['wall'])
+    _champ.pop('launch_checked', None)
     return ps
 
 
@@ -990,7 +1602,7 @@ class ChampSelectTracker:
         self.source = p['source']
         d = p.get('draft') or {}
         key = (p['heroId'], p['hero'], self.mode,
-               d.get('initialPreviewUntil'),
+               d.get('initialPreviewUntil'), d.get('readInitialTitles'),
                d.get('initialSelectionPending'),d.get('opponentsVisible'),tuple(d.get('initialChoices') or ()),
                tuple(d.get('bench') or ()),
                tuple((t.get('cellId'), t.get('championId'), t.get('isSelf')) for t in (d.get('team') or ())),
@@ -1002,10 +1614,250 @@ class ChampSelectTracker:
 
 
 def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
+    import live_feed
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing, nullcontext
+    # Fresh LCU endpoints are discovered off the state loop. A slow CIM
+    # query must not stall log progress or a mid-game 2999 reconnect.
+    managed = live_feed.managed()
+    with (closing(live_feed.Publisher()) if managed else nullcontext()) as feed, \
+            (ThreadPoolExecutor(max_workers=1) if managed else nullcontext()) as pool:
+        if pool is not None:
+            _pt_cache['lookup_pool'] = pool
+        try:
+            return _run_state(out_path, interval, heartbeat, max_ticks, feed)
+        finally:
+            for key in ('lookup_pool', 'discovery', 'pending_pair', 'request_metrics', 'route_pauses', 'route_port'):
+                _pt_cache.pop(key, None)
+            if _pt_cache.pop('registration_owner', None):
+                _pt_cache.update(pt=None, at=0., phase=None, phase_at=0., endpoint_owner=None)
+                _forget_draft()
+
+
+def _lobby_summary(value):
+    """Display-only. Keep neither member objects nor strings supplied by players."""
+    if not isinstance(value, dict):
+        return None
+    members, config = value.get('members'), value.get('gameConfig')
+    if (not isinstance(members, list) or not 1 <= len(members) <= 10
+            or not all(isinstance(row, dict) for row in members) or not isinstance(config, dict)):
+        return None
+    limit = config.get('maxLobbySize')
+    if limit is not None and (type(limit) is not int or limit < len(members)):
+        return None
+    mode = config.get('gameMode')
+    if not isinstance(mode, str) or value.get('gameMode', mode) != mode:
+        return None
+    qid = config.get('queueId', value.get('queueId'))
+    if (value.get('queueId', qid) != qid
+            or qid is not None and (type(qid) is not int or qid < 0)):
+        return None
+    if qid in KIWI_QUEUE_IDS or mode == 'KIWI':
+        if ((qid not in (0, None) and qid not in KIWI_QUEUE_IDS)
+                or _kiwi_evidence(value, config) is not True):
+            return None
+    if qid == 450 and mode != 'ARAM':
+        return None
+    label = {'KIWI': '海克斯大乱斗', 'ARAM': '极地大乱斗', 'CLASSIC': '召唤师峡谷',
+             'CHERRY': '斗魂竞技场', 'URF': '无限火力', 'TFT': '云顶之弈',
+             'PRACTICETOOL': '训练模式'}.get(mode)
+    return (len(members), label) if label else None
+
+
+def _read_party(credentials):
+    # Only the existing discovery worker calls this. No cache, metrics or
+    # journal mutation from that thread, including on a failed request.
+    started = time.monotonic()
+    try:
+        port, token = credentials
+        auth = base64.b64encode(f'riot:{token}'.encode()).decode()
+        req = urllib.request.Request(f'https://127.0.0.1:{port}/lol-lobby/v2/lobby',
+                                     headers={'Authorization': 'Basic ' + auth})
+        summary = _lobby_summary(_read_local_json(req, timeout=.2))
+        outcome, retry = ('ok' if summary else 'empty'), 0.
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        summary, outcome, retry = None, _lcu_error(exc), _retry_after(exc)
+    return summary, outcome, retry, time.monotonic() - started
+
+
+class _LobbyDisplay:
+    """Optional home-page metadata, never an input to overlay/launch decisions."""
+
+    def __init__(self):
+        self.key = self.job = self.summary = None
+        self.next_read = self.expires = self.retry_until = 0.
+        self.job_owner = self.retry_owner = None
+        self.edge_after = 0.
+        self.discard = False
+
+    def poll(self, idle, phase):
+        cache = _pt_cache
+        pair = cache.get('client_pair')
+        wall = time.time()
+        if (not idle or not pair or cache.get('game_process') is not False
+                or cache.get('process_probe_ids') != (pair[1],)
+                or not 0 <= wall-cache.get('process_probe_at', 0.) < LCU_PROCESS_PROBE_INTERVAL):
+            visible = None
+        elif phase is None:
+            # A verified local log may name the phase, never supply credentials.
+            visible = cache.get('log_phase')
+            if (_client_log.owner != pair or _client_log.path is None
+                    or _client_log.phase != visible):
+                visible = None
+        else:
+            visible = phase if 0 <= wall-cache.get('phase_at', 0.) < _PHASE_CACHE else None
+        fields = {'lobbyPhase': visible} if visible in _PREGAME else {}
+        pool, pt = cache.get('lookup_pool'), cache.get('pt')
+        key = None
+        age = wall - cache.get('at', 0.)
+        if (fields and phase in ('Lobby', 'Matchmaking') and pool is not None and pt
+                and cache.get('endpoint_owner') == (pair[1],) and 0 <= age < 600):
+            key = pair, phase, pt
+        if key != self.key:
+            # On a verified queue/cancel boundary, get a fresh room instead
+            # of displaying the previous roster or waiting a full idle cycle.
+            # Limit early refresh to once in 10 s, at least 2 s after a send.
+            if (key and self.key and key[0] == self.key[0] and key[2] == self.key[2]
+                    and hasattr(self, 'sent') and time.monotonic() >= self.edge_after):
+                self.next_read = min(self.next_read, self.sent + 2.)
+                self.edge_after = time.monotonic() + 10.
+            self.key, self.summary = key, None
+            if self.job is not None:
+                # A cancelled queued job never sent a request. A running or
+                # finished one must still be counted, even on a phase change.
+                if self.job.cancel():
+                    self.job = None
+                else:
+                    self.discard = True
+        now = time.monotonic()
+        if self.job is not None and self.job.done():
+            job, self.job = self.job, None
+            try:
+                summary, outcome, retry, duration = job.result()
+            except Exception:
+                summary, outcome, retry, duration = None, 'failed', 0., 0.
+            metrics = cache.get('request_metrics')
+            if metrics is not None:
+                metrics.record('lcu_http_lobby', duration)
+            _record_lcu('lobby_' + outcome)
+            fresh = 0 <= now - self.sent < 1.5
+            if not self.discard:
+                self.summary = summary if fresh else None
+                self.expires = self.sent + 12.
+            if not summary or not fresh:
+                self.retry_owner = self.job_owner
+                self.retry_until = now + max(30., retry)
+        if not key:
+            return fields
+        if now >= self.expires:
+            self.summary = None
+        # During normal endpoint renewal keep only an already validated
+        # summary within its original TTL. Never send reads during discovery.
+        owner = pair, pt[0]
+        if (self.job is None and now >= self.next_read and age < 590
+                and not cache.get('discovery')
+                and (owner != self.retry_owner or now >= self.retry_until)
+                and not any(pause.waiting() for pause in cache.get('route_pauses', {}).values())):
+            self.sent, self.next_read = now, now + 10.
+            self.job_owner, self.discard = owner, False
+            try:
+                self.job = pool.submit(_read_party, pt)
+            except RuntimeError:
+                self.summary = None
+        if self.summary:
+            fields.update(partySize=self.summary[0], lobbyMode=self.summary[1])
+        return fields
+
+
+class _IdleLiveProbe:
+    """Only slow the idle fallback. Never rate-limit active or loading reads."""
+    def __init__(self):
+        self.last_hint = None
+        self.next_probe = 0.
+
+    def due(self, phase, idle, now):
+        if not idle:
+            self.last_hint = None
+            return True
+        hint = phase or _pt_cache.get('log_phase')
+        if hint not in ('GameStart', 'InProgress'):
+            # In post-game the managed worker refreshes phase and process
+            # together every 2 s. Reuse a negative snapshot for that cycle.
+            age = now - _pt_cache.get('process_probe_at', float('-inf'))
+            seen = _pt_cache.get('game_process')
+            if (seen is False and phase in _DRAFT_CLEAR and phase not in _PREGAME
+                    and phase != 'None' and _pt_cache.get('lookup_pool') is not None
+                    and 0 <= age < _IDLE_RECHECK):
+                self.last_hint = None
+                return False
+            if seen is not None and 0 <= age < LCU_PROCESS_PROBE_INTERVAL:
+                self.last_hint = None
+                return seen
+        if phase in _PREGAME:
+            self.last_hint = None
+            return False
+        if hint is None and _pt_cache.get('process_probe_ids', ()) is None:
+            hint = 'None'  # degraded snapshot + no phase: periodic midgame rescue
+        if hint not in _DRAFT_CLEAR:
+            self.last_hint = None
+            return True
+        # If the phase may be stale (log fallback, idle or post-game), probe
+        # once immediately, then periodically until we get better evidence.
+        if (hint == self.last_hint and 0 < self.next_probe - now <= _IDLE_RECHECK):
+            return False
+        self.last_hint = hint
+        self.next_probe = now + _IDLE_RECHECK
+        return True
+
+
+def _run_state(out_path, interval, heartbeat, max_ticks, feed):
     metrics=Metrics('state')
+    _pt_cache['request_metrics'] = metrics
+    health=LiveFeedHealth(metrics)
+    health.read_pause = _ReadPause()
+    idle_probe = _IdleLiveProbe()
+
+    def read_live(**options):
+        nonlocal resumed_frame
+        if health.read_pause.waiting():
+            # The initial failure already withdrew the previous live frame.
+            # A skipped read must not count as another HTTP call or lost edge.
+            metrics.count('game_api_backoff')
+            return None
+        with metrics.span('game_api'):
+            raw = fetch(health=health, **options)
+            received = time.monotonic()
+            if feed is None:
+                sample = sample_of(raw)
+            else:
+                packet, player = _matched_packet(raw)
+                sample = _sample_from_match(packet, player)
+                if not sample or sample['gameMode'] != 'KIWI':
+                    player = None
+                elif player is None:
+                    metrics.count('live_identity_unavailable')
+                elif any(player.get(k) is None for k in ('level', 'isDead', 'respawnTimer')):
+                    metrics.count('live_fields_unavailable')
+                if player is not None:
+                    # A 200 response with no inventory is not an empty bag.
+                    # Reuse the one matched packet, even while panels are closed.
+                    if sample.get('inventoryIds') is None:
+                        metrics.count('live_inventory_unavailable')
+                    if not sample.get('heroId'):
+                        metrics.count('live_hero_unavailable')
+                # If both channels resume together, publish only one recovery
+                # edge after the mode record. Never delay a mode revocation.
+                if journal.failures and feed.interrupted and sample and sample['gameMode'] == 'KIWI':
+                    resumed_frame = sample, player, received
+                else:
+                    feed.update(sample, player, received)
+        # Edge-triggered flushes must include the HTTP attempt that caused them.
+        return health.observe(sample)
+
     out_path = out_path or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                         'out', 'states.jsonl')
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    journal = EventJournal(out_path, metrics)
     sm = StateMachine()
     cst = ChampSelectTracker()
     ticks = 0
@@ -1013,30 +1865,56 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
     last_state = None
     last_mode = None
     last_roster = None
-    last_inventory = None
+    last_inventory = last_level = None
+    last_hero = None
+    last_draft = None
     next_roster_poll = 0.0
+    roster_query = None
     loading_kiwi = False
     live_last_tick = False
-    print(f'状态识别已启动 -> {out_path}', flush=True)
+    next_draft_rescue = 0.
+    progress(f'状态识别已启动 -> {out_path}')
+
+    last_idle = False
+    lobby_display = _LobbyDisplay()
+    lobby_fields = last_lobby_fields = {}
 
     def emit(payload, confirmed_lobby=False):
-        nonlocal last_write, last_state, last_mode, last_roster, last_inventory
+        nonlocal last_idle, last_lobby_fields
+        nonlocal last_write, last_state, last_mode, last_roster, last_inventory, last_level, last_hero, last_draft
         if payload.get('state') == OFFLINE and not _pt_cache.get('phase') and not _pt_cache.get('log_phase'):
             payload = dict(payload, draftUnavailable=True)
+        shown = lobby_fields if confirmed_lobby and payload.get('state') == OFFLINE else {}
         if confirmed_lobby:
-            payload = dict(payload, lobbyConfirmed=True)
-        with open(out_path, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + '\n')
+            payload = dict(payload, lobbyConfirmed=True, **shown)
+        idle = payload.get('state') == OFFLINE and _restart_idle(time.time())
+        if idle:
+            payload = dict(payload, lobbyIdle=True)
+        recovering = journal.failures
+        if not journal.write(payload):
+            return
+        if (recovering and feed is not None and payload.get('gameMode') == 'KIWI'
+                and payload.get('state') in (IN_GAME, DEATH)):
+            # The HUD may have drained the first reply while unauthorized.
+            # Revalidate this same hand once on the next ordinary live tick,
+            # after the durable state, even if the current HUD tick already
+            # read the old tail. Coalesce with a pending API recovery.
+            feed.interrupted = True
+        last_idle = idle
+        last_lobby_fields = shown
         last_write, last_state = payload.get('wall') or time.time(), payload.get('state')
         last_mode = payload.get('gameMode')
         last_roster = payload.get('loadingRoster')
         last_inventory = payload.get('inventoryIds')
+        last_level = payload.get('level')
+        last_hero, last_draft = payload.get('heroId'), payload.get('draft')
 
     while True:
         metrics.flush()
         if max_ticks is not None and ticks >= max_ticks:
             return
         ticks += 1
+        resumed_frame = None
         now = time.time()
 
         # Once the game API is live, polling champ select can repeatedly
@@ -1045,16 +1923,74 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         checked_live = live_last_tick
         s = None
         if checked_live:
-            with metrics.span('game_api'):
-                s = sample_of(fetch())
+            s = read_live()
         if s is not None:
             metrics.count('live_skipped_draft_poll')
             cs = None
         else:
+            if checked_live:
+                # The very first missed live frame can already be a new draft.
+                # Do not reuse an old InProgress phase for another two seconds.
+                _pt_cache['phase_at'] = 0.
             live_last_tick = False
             with metrics.span('lcu_poll'):
                 cs = cst.poll(now)
+        # A stale ChampSelect hint (including a session 404 or a log tail)
+        # must not monopolise the loop after the game executable appears.
+        # Only an actual 2999 packet may replace it, never a process name.
+        if cst.key is not None and not checked_live:
+            probe_time = time.monotonic()
+            snapshot_failed = _pt_cache.get('process_probe_ids', ()) is None
+            if ((_pt_cache.get('game_process') is True or snapshot_failed)
+                    and probe_time >= next_draft_rescue):
+                next_draft_rescue = probe_time + (_IDLE_RECHECK if snapshot_failed else 1.)
+                metrics.count('draft_game_probe')
+                s = read_live(timeout=_IDLE_GAME_TIMEOUT)
+                if s is not None:
+                    metrics.count('draft_game_rescued')
+                    cst = ChampSelectTracker()
+                    cs = None
+                    sm.draft = None
+        else:
+            next_draft_rescue = 0.
+
+        # A positive pregame reading rules out 2999 while idle. Unknown
+        # phases keep their normal mid-game rescue.
+        ph = _pt_cache.get('phase')
+        # Wake the scanner before any further game/roster lookup. This is
+        # preparation only. The scanner still requires a live KIWI frame.
+        if feed is not None and (s is not None or cst.key is not None
+                or _pt_cache.get('game_process') is True
+                or (ph or _pt_cache.get('log_phase')) in (
+                    'Matchmaking', 'ReadyCheck', 'ChampSelect', 'GameStart', 'InProgress')):
+            feed.prepare_detector()
+        if cst.key is None and not checked_live and s is None:
+            idle = sm.state in (OFFLINE, CHAMP_SELECT)
+            if not idle_probe.due(ph, idle, time.time()):
+                metrics.count('pregame_skipped_game_api')
+            else:
+                quick = idle and ph in (None, 'None')
+                s = read_live(timeout=_IDLE_GAME_TIMEOUT if quick else 1.2)
+        # Either the 2999 miss or the final launch lookup can span the
+        # phase-cache deadline. Resolve that edge once via the normal draft
+        # gate. A new pick must never enter an unguarded loading lookup.
+        launch_hero = None
+        if cst.key is None and s is None and ph in ('GameStart', 'InProgress'):
+            expires = _pt_cache.get('phase_at', 0.) + _PHASE_CACHE
+            if ph == 'GameStart' and time.time() < expires:
+                launch_hero = lcu_champion()
+            if now < expires <= time.time():
+                with metrics.span('lcu_poll'):
+                    cs = cst.poll(time.time())
+            # A failed final session can also invalidate the endpoint.
+            ph = _pt_cache.get('phase')
+        lobby_fields = lobby_display.poll(s is None and cst.key is None and cs is None, ph)
         if cs:
+            idle_probe.last_hint = None
+            health.read_pause.clear()
+            health.reset()
+            if feed is not None:
+                feed.end()
             # Publish the completion time, including slow endpoint discovery.
             cs['wall'] = round(time.time(), 3)
             emit(cs)
@@ -1063,11 +1999,11 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
             sm.known_hero = (cs.get('heroId'), cs.get('hero'))
             sm.draft = cs.get('draft')
             sm.loading_roster, next_roster_poll = None, 0.0
-            print(f"选人 -> {cs.get('hero') or 'unknown'} (heroId={cs.get('heroId')})", flush=True)
+            progress(f"选人 -> {cs.get('hero') or 'unknown'} (heroId={cs.get('heroId')})")
             time.sleep(interval)
             continue
         if cst.key is not None:
-            if now-last_write >= heartbeat:
+            if journal.failures or now-last_write >= heartbeat:
                 hb = {'state': CHAMP_SELECT, 't': None, 'wall': round(now, 3),
                       'heroId': cst.key[0], 'hero': cst.key[1],
                       'level': None, 'source': cst.source}
@@ -1080,19 +2016,9 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
             time.sleep(interval)
             continue
 
-        # cst.poll already queried gameflow. A positive lobby/queue reading
-        # while idle rules out an active match, so do not block that worker
-        # on port 2999. Unknown phases still probe for mid-game startup.
-        ph = _pt_cache.get('phase')
-        idle = sm.state in (OFFLINE, CHAMP_SELECT)
-        if not checked_live:
-            if idle and ph in _PREGAME:
-                metrics.count('pregame_skipped_game_api')
-            else:
-                with metrics.span('game_api'):
-                    quick = idle and ph in (None, 'None')
-                    s = sample_of(fetch(timeout=_IDLE_GAME_TIMEOUT) if quick else fetch())
         live_last_tick = s is not None
+        if live_last_tick:
+            idle_probe.last_hint = None
         confirmed_lobby = False
         source = 'lcu2999'
         log_loading = None
@@ -1108,22 +2034,60 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         elif s is None:
             lobby_phase = ph or _pt_cache.get('log_phase')
             confirmed_lobby = lobby_phase in _PREGAME or lobby_phase in ('EndOfGame', 'PreEndOfGame', 'WaitingForStats')
+            if confirmed_lobby:
+                if _pt_cache.get('game_process') is False:
+                    health.read_pause.clear()
+                health.reset()
+                if feed is not None:
+                    feed.end(lobby=_detector_lobby(ph, time.time()))
+            if ph == 'InProgress' and sm.state in (IN_GAME, DEATH):
+                # The client can remain InProgress through a 2999 interruption.
+                # Revoke the prior mode immediately, without replaying a loading
+                # roster or issuing extra champion/draft requests while waiting.
+                sm._dead_hits = 0
+                if journal.failures or last_state != WAITING or now-last_write >= heartbeat:
+                    emit({'state': WAITING, 't': None, 'wall': round(time.time(), 3), 'source': source})
+                time.sleep(interval)
+                continue
             sm.phase = LOADING if ph == 'GameStart' else (WAITING if ph == 'InProgress' else None)
-            sm.known_hero = lcu_champion() if sm.phase else (None, None)
-            sm.draft = lcu_draft() if sm.phase else None
+            if ph == 'GameStart':
+                sm.known_hero = launch_hero or lcu_champion()
+            elif ph == 'InProgress':
+                # The selection endpoint has closed. Do not let a second
+                # phase read open a new draft inside this waiting event.
+                _champ.pop('launch_checked', None)
+                sm.known_hero = _champ['id'], _champ['name']
+            else:
+                sm.known_hero = None, None
+            sm.draft = _launch_draft(ph) if sm.phase else None
             if not sm.phase:
                 loading_kiwi = False
                 sm.loading_roster, next_roster_poll = None, 0.0
-            elif now >= next_roster_poll:
-                # One response checks the mode and provides the optional roster.
-                flow = _gameflow_session() if _pt_cache.get('pt') else None
-                loading_kiwi = _flow_kiwi(flow, ('GameStart','InProgress')) is True
+            elif now >= next_roster_poll or roster_query != (sm.known_hero[0], sm.draft):
+                # Poll independently of disk write success. An unavailable
+                # state file must not trigger extra gameflow requests.
+                roster_query = sm.known_hero[0], sm.draft
+                # A launch already vetoed by the same draft cannot display a
+                # roster. Skip only the request whose result would be ignored.
+                eligible = (not _draft.get('launch_veto')
+                            and (sm.draft or {}).get('kiwiConfirmed') is not False)
+                flow = _gameflow_session() if eligible and _pt_cache.get('pt') else None
+                loading_kiwi = eligible and _flow_kiwi(flow, ('GameStart','InProgress')) is True
+                if loading_kiwi and _draft.get('queue_id') is not None:
+                    game = flow['gameData']
+                    queue = game.get('queue', {})
+                    ids = (flow.get('queueId'), game.get('queueId'), queue.get('queueId'), queue.get('id'))
+                    loading_kiwi = all(qid == _draft['queue_id'] for qid in ids if qid is not None)
                 sm.loading_roster = lcu_loading_roster(sm.draft, session=flow) if loading_kiwi else None
                 next_roster_poll = now + 2
         else:
             _client_log.launch_at = None
             loading_kiwi = False
             sm.phase = None
+            if not checked_live:
+                # The live API has taken over. Never reuse a final draft or
+                # a 404 from this launch if the lobby is skipped on return.
+                _forget_draft()
             if not isinstance(s.get('t'), (int,float)) or s['t'] >= 1:
                 sm.loading_roster, next_roster_poll = None, 0.0
         evs = sm.feed(s)
@@ -1131,20 +2095,31 @@ def run(out_path=None, interval=0.4, heartbeat=HEARTBEAT, max_ticks=None):
         for kind, payload in evs:
             if s is None and sm.phase and loading_kiwi and payload.get('state') in (LOADING, WAITING):
                 payload['gameMode'] = 'KIWI'
-            fresh = (now - last_write) >= heartbeat
+            fresh = journal.failures or (now - last_write) >= heartbeat
             if (kind == 'state' or fresh or payload.get('state') != last_state or payload.get('gameMode') != last_mode
+                    or payload.get('state') in (LOADING, WAITING)
+                    and (payload.get('heroId') != last_hero or payload.get('draft') != last_draft)
+                    # A changed/missing player or level must reach every panel
+                    # on this tick, even if the item list stayed identical.
+                    or (payload.get('state') in (IN_GAME, DEATH)
+                        and (payload.get('heroId') != last_hero or payload.get('level') != last_level))
                     or payload.get('inventoryIds') != last_inventory
                     or payload.get('loadingRoster') != last_roster):
                 payload = dict(payload, wall=round(now, 3), source=source)
                 emit(payload, confirmed_lobby)
                 wrote = True
                 if kind == 'state':
-                    print(f"状态 -> {payload['state']}" + (f" (复活 {payload.get('respawn')}s)"
-                                                          if payload.get('respawn') else ''), flush=True)
+                    progress(f"状态 -> {payload['state']}" + (f" (复活 {payload.get('respawn')}s)"
+                                                             if payload.get('respawn') else ''))
         # 没有事件时也按心跳写一行, 让下游能判断「活着但没对局」
-        if not wrote and (now - last_write) >= heartbeat:
+        if not wrote and (journal.failures or (now - last_write) >= heartbeat
+                          or (sm.state == OFFLINE and lobby_fields != last_lobby_fields)
+                          or (last_idle and not _restart_idle(time.time()))):
             payload = {'state': sm.state, 't': None, 'wall': round(now, 3), 'source': source}
             emit(payload, confirmed_lobby)
+        if resumed_frame and journal.failures:
+            # Still no disk recovery. Keep the live channel moving this tick.
+            feed.update(*resumed_frame)
         time.sleep(interval)
 
 

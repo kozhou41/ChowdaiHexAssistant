@@ -110,6 +110,48 @@ class DraftModeEvidence(unittest.TestCase):
                 self.assertFalse(self.log.kiwi_confirmed)
                 self.assertTrue(self.log.kiwi_rejected)
 
+    def test_new_queue_in_same_lobby_replaces_an_old_mode(self):
+        for switch_at in ('Lobby', 'Matchmaking'):
+            for qid in (2400, 3270):
+                with self.subTest(phase=switch_at, qid=qid):
+                    self.phase('Lobby')
+                    self.queue(450, mode='ARAM')
+                    if switch_at == 'Lobby':
+                        self.queue(qid, custom=qid == 3270)
+                    self.phase('Matchmaking')
+                    self.queue(qid, custom=qid == 3270)
+                    self.phase('ReadyCheck')
+                    self.phase('ChampSelect')
+                    self.session(queueId=qid, isCustomGame=qid == 3270)
+                    self.assertTrue(self.log.kiwi_confirmed)
+
+    def test_reverse_switch_partial_and_late_changes_never_bypass_veto(self):
+        self.phase('Lobby')
+        self.queue(2400)
+        self.queue(450, mode='ARAM')
+        self.phase('ChampSelect')
+        self.session(queueId=2400)
+        self.assertFalse(self.log.kiwi_confirmed)
+        for phase, qid in (('Lobby', None), ('Lobby', True), ('ReadyCheck', 2400),
+                           ('ChampSelect', 2400)):
+            with self.subTest(phase=phase, qid=qid):
+                self.phase('Lobby')
+                self.queue(450, mode='ARAM')
+                if phase != 'Lobby':
+                    self.phase(phase)
+                self.queue(qid)
+                if phase != 'ChampSelect':
+                    self.phase('ChampSelect')
+                self.session(queueId=2400)
+                self.assertFalse(self.log.kiwi_confirmed)
+
+    def test_late_queue_cannot_retag_an_already_confirmed_session(self):
+        self.phase('ChampSelect')
+        self.session(queueId=2400, isCustomGame=False)
+        self.assertTrue(self.log.kiwi_confirmed)
+        self.queue(3270, custom=True)
+        self.assertFalse(self.log.kiwi_confirmed)
+
     def test_session_veto_wins_over_explicit_kiwi_queue(self):
         for flag in ('isSpectating', 'isSpectator', 'isCoopVsAI', 'isTutorial'):
             with self.subTest(flag=flag):

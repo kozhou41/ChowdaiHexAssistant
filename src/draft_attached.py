@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 import panel_design as data
 import panel_tactical as ui
-from draft_bench_geometry import REFERENCE_HEIGHT, footer_boxes
+from draft_bench_geometry import MIN_RANK_PX, REFERENCE_HEIGHT, footer_boxes
 from player_overview import hero_stats
 from single_line import fit_label
 from champion_titles import champion_title
@@ -58,7 +58,10 @@ def _strip(identifier, width, height, header, current):
     try:
         with Image.open(ui.asset_root()/'splash'/f'{identifier}.jpg') as source:
             art_width = round(width*1.19) if header else round(width*.75)
-            art = ImageOps.fit(source.convert('RGBA'), (art_width, height),
+            # JPG splashes are opaque. Keep RGB until putalpha below supplies
+            # the real alpha, skipping a full-size conversion and premultiplication.
+            opaque = source.format=='JPEG' and source.mode=='RGB' and 'transparency' not in source.info
+            art = ImageOps.fit(source if opaque else source.convert('RGBA'), (art_width, height),
                                method=Image.Resampling.LANCZOS, centering=(.5, .2 if header else .35))
     except (OSError, ValueError):
         return None
@@ -208,7 +211,7 @@ def render_bench(bench, frames, leader, client_height=REFERENCE_HEIGHT, *, rank_
     left = max(0,frames[0][0]-pad)
     top = max(0,min(y for _,y,_,_ in frames)-pad)
     right = frames[-1][0]+frames[-1][2]+pad
-    bottom = min(footers[0][3], max(y+h for _,y,_,h in frames)+pad)
+    bottom = min(footers[0][3], max(y+h for _,y,_,h in frames)+pad+1)
     image = Image.new('RGBA',(right-left,bottom-top))
     draw = ImageDraw.Draw(image)
     for identifier,(x,y,w,h) in zip(bench,frames,strict=True):
@@ -222,14 +225,14 @@ def render_bench(bench, frames, leader, client_height=REFERENCE_HEIGHT, *, rank_
         color = rank_ink(stats)
         if frame_width and color:
             draw.rectangle((x, y, x+w-1, y+h-1), outline=color,
-                           width=max(1, round(frame_width*w/58)))
+                           width=max(1, round(frame_width*h/58)))
         if not rank_enabled:
             continue
         label = str(rank)
-        font = ui.font(round(h*(19 if rank >= 100 else 20)/58),True,False,label)
+        font = ui.font(max(MIN_RANK_PX,round(h*(19 if rank >= 100 else 20)/58)),True,False,label)
         stroke = max(1,round(h/38))
         # Pillow anchors to ink, whereas the CSS line box includes descent.
-        baseline = min(y+h+round(h*4/58),image.height-stroke-1)
+        baseline = min(y+h+round(h*4/58),image.height-stroke-2)
         draw.text((x-round(w*4/58),baseline),label,font=font,anchor='lb',
                   fill=color or '#e1cf99',stroke_width=stroke,stroke_fill='#010407')
     return image,(left,top)

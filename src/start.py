@@ -74,7 +74,11 @@ def write_health(procs, state='running'):
 
 def main():
     if '--stop' in sys.argv:
-        open(STOP, 'w').close()
+        try:
+            open(STOP, 'w').close()
+        except OSError as error:
+            say(f'无法写入停止标记：{error}')
+            return 1
         say('已让助手停止 (out/STOP), 几秒内会全部退出')
         return 0
     os.makedirs(OUT, exist_ok=True)
@@ -99,11 +103,73 @@ def main():
         return _run()
 
 
+def _spawn(name, cmd, feed_env):
+    # The diagnostic file is optional. Never redirect to a console or a
+    # pipe nobody drains, and never retry Popen just because close failed.
+    try:
+        sink = open(os.path.join(OUT, f'{name}-err.log'), 'ab', buffering=0)
+    except OSError as error:
+        log(f'{name} 错误日志不可写，转为静默运行：{error}')
+        sink = subprocess.DEVNULL
+    try:
+        return subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, cwd=HERE,
+                                env=feed_env if name != '面板' else None,
+                                stdin=subprocess.DEVNULL, stdout=sink, stderr=sink)
+    finally:
+        if sink != subprocess.DEVNULL:
+            try:
+                sink.close()
+            except OSError:
+                pass
+
+
+def _stop_workers(procs):
+    write_health(procs, 'stopping')
+    try:
+        open(STOP, 'w').close()
+    except OSError as error:
+        log(f'无法写入停止标记，直接关闭子进程：{error}')
+    for name, p in procs.items():
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except OSError as error:
+            log(f'{name} 结束请求失败：{error}')
+
+    # The desktop waits five seconds for the supervisor. Share each deadline
+    # across all owned processes, including workers which deny termination.
+    pending = procs
+    for escalate, budget in ((True, 3.), (False, 1.)):
+        deadline = time.monotonic() + budget
+        remaining = {}
+        for name, p in pending.items():
+            try:
+                p.wait(timeout=max(0., deadline-time.monotonic()))
+            except (subprocess.TimeoutExpired, OSError):
+                remaining[name] = p
+        pending = remaining
+        if not pending:
+            break
+        if escalate:
+            for name, p in pending.items():
+                try:
+                    p.kill()
+                except OSError as error:
+                    log(f'{name} 强制结束失败：{error}')
+    write_health(procs, 'stopping' if pending else 'stopped')
+    log('助手已停止' if not pending else '未确认退出：' + '、'.join(pending))
+
+
 def _run():
-    for name in ('slot-log.jsonl', 'advice.jsonl', 'states.jsonl'):   # 两个下游进程都是「追加/从末尾读」, 文件不存在会直接退出
+    # Readers can attach before the first append. Prepare empty journals
+    # when possible, but leave recovery to the individual writers on failure.
+    for name in ('slot-log.jsonl', 'advice.jsonl', 'states.jsonl'):
         p = os.path.join(OUT, name)
         if not os.path.exists(p):
-            open(p, 'a', encoding='utf-8').close()
+            try:
+                open(p, 'a', encoding='utf-8').close()
+            except OSError as error:
+                log(f'{name} 暂时无法创建，等待对应进程重试：{error}')
     if os.path.exists(STOP):
         os.remove(STOP)               # 上次的停止文件会立刻把新进程停掉, 先清掉
     with open(LOCK + '.tmp', 'w', encoding='ascii') as stream:
@@ -111,6 +177,9 @@ def _run():
     os.replace(LOCK + '.tmp', LOCK)
     log('助手启动')
 
+    # Keep the same channel for worker restarts, never across desktop runs.
+    import live_feed
+    feed_env = dict(os.environ, **{live_feed.ENV: os.urandom(16).hex()})
     jobs = [
         ('检测', [sys.executable, os.path.join(HERE, 'watch_slots.py')]),
         ('推荐', [sys.executable, os.path.join(HERE, 'live_advisor.py')]),
@@ -118,47 +187,58 @@ def _run():
         ('状态', [sys.executable, os.path.join(HERE, 'game_states.py'), '--out', os.path.join(OUT, 'states.jsonl')]),
     ]
     procs = {}
+    started, retry_at, delays = {}, {}, {}
+
+    def defer(name, reason, initial):
+        delay = min(8., max(initial, 2. * delays.get(name, 0.)))
+        delays[name] = delay
+        retry_at[name] = time.monotonic() + delay
+        log(f'{name} {reason}，{delay:g} 秒后重试')
+
     try:
         while not os.path.exists(STOP):
             for name, cmd in jobs:
                 p = procs.get(name)
-                if p is not None and p.poll() is None:
-                    continue
                 if p is not None:
-                    log(f'{name} 进程退出了 (返回码 {p.returncode}), 重新启动')
-                    time.sleep(1.0)
-                    if os.path.exists(STOP):
-                        break
+                    try:
+                        code = p.poll()
+                    except OSError:
+                        continue  # Never replace a worker of unknown liveness.
+                    if code is not None:
+                        del procs[name]
+                        if time.monotonic() - started.pop(name) >= 10.:
+                            delays.pop(name, None)
+                        defer(name, f'进程退出 (返回码 {code})', 1.)
+                    continue
+                if name in retry_at:
+                    if time.monotonic() < retry_at[name]:
+                        continue
+                    del retry_at[name]
+                if os.path.exists(STOP):
+                    return 0  # finally still closes every child already started
                 try:
-                    # 子进程的 stdout/stderr 落到单独文件: pythonw 下没有控制台, 崩了也能查
-                    errlog = open(os.path.join(OUT, f'{name}-err.log'), 'ab', buffering=0)
-                    procs[name] = subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, cwd=HERE,
-                                                   stdin=subprocess.DEVNULL, stdout=errlog, stderr=errlog)
-                    log(f'{name} 已启动 (进程 {procs[name].pid})')
+                    procs[name] = _spawn(name, cmd, feed_env)
                 except OSError as e:
-                    log(f'{name} 启动失败: {e}')
+                    defer(name, f'启动失败：{e}', 2.)
+                else:
+                    started[name] = time.monotonic()
+                    log(f'{name} 已启动 (进程 {procs[name].pid})')
             write_health(procs)
-            time.sleep(2.0)
+            # Normal operation still polls every two seconds. Only a
+            # pending restart can wake this loop earlier.
+            wait = min(2., min(retry_at.values()) - time.monotonic()) if retry_at else 2.
+            if wait > 0:
+                time.sleep(wait)
     except KeyboardInterrupt:
         log('收到 Ctrl+C')
     finally:
-        write_health(procs, 'stopping')
-        open(STOP, 'w').close()
-        for name, p in procs.items():
-            if p.poll() is None:
-                p.terminate()
-        for p in procs.values():
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=3)
-        write_health(procs, 'stopped')
-        log('助手已停止')
         try:
-            os.remove(LOCK)
-        except OSError:
-            pass
+            _stop_workers(procs)
+        finally:
+            try:
+                os.remove(LOCK)
+            except OSError:
+                pass
     return 0
 
 

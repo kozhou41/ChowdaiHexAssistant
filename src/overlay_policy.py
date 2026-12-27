@@ -43,32 +43,102 @@ def panel_position(mon, rect, kind, width, height, view=None):
 
 class JsonTail:
     """Tail complete JSONL records; retain partial writes until completed."""
-    def __init__(self, path):
+    def __init__(self, path, *, from_start=False):
         self.path = path
-        self.pos = os.path.getsize(path) if os.path.exists(path) else 0
+        self.pos = 0
+        self._file = self._seen = None
+        self._suffix = b''
+        if not from_start:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                return
+            self._file = stat.st_dev, stat.st_ino
+            self.pos = stat.st_size
+            self._seen = self._file, self.pos, stat.st_mtime_ns
 
-    def read(self):
+    def snapshot(self, *, latest=False):
+        """Recover a bounded suffix, without consuming concurrent appends."""
+        if not self.pos:
+            return []
+        # Include one preceding byte to distinguish a boundary from the
+        # middle of a line, including a cut through a UTF-8 character.
+        start = max(0, self.pos - 262144 - 1)
         try:
-            size=os.path.getsize(self.path)
-            if size < self.pos:
-                self.pos = 0
-            if size==self.pos:return []
-            records = []
             with open(self.path, 'rb') as stream:
-                stream.seek(self.pos)
+                stat = os.fstat(stream.fileno())
+                if (stat.st_dev, stat.st_ino) != self._file or stat.st_size < self.pos:
+                    return []
+                stream.seek(start)
+                block = stream.read(self.pos - start)
+        except OSError:
+            return []
+        if len(block) != self.pos - start:
+            return []
+        end = block.rfind(b'\n') + 1
+        if end or not start:
+            self.pos = start + end
+            self._suffix = block[max(0, end-64):end]
+        if end != len(block):
+            # A close or a different mode may be in flight. Leave the partial
+            # line for read() instead of reviving earlier display authority.
+            return []
+        rows = []
+        lines = block.split(b'\n')
+        for line in reversed(lines[1 if start else 0:-1]):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                break  # Corruption is a boundary, not permission to go further back.
+            if not isinstance(row, dict):
+                break
+            rows.append(row)
+            if latest:
+                break
+        rows.reverse()
+        return rows
+
+    def read(self, *, limit=None):
+        records = []
+        try:
+            stat = os.stat(self.path)
+            stamp = (stat.st_dev, stat.st_ino), stat.st_size, stat.st_mtime_ns
+            if stamp == self._seen:
+                return records
+            with open(self.path, 'rb') as stream:
+                stat = os.fstat(stream.fileno())
+                identity = stat.st_dev, stat.st_ino
+                # A replacement can already be larger than the old file.
+                # Check a short suffix for truncation and regrowth in place.
+                restart = identity != self._file or stat.st_size < self.pos
+                if not restart:
+                    stream.seek(self.pos - len(self._suffix))
+                    restart = stream.read(len(self._suffix)) != self._suffix
+                if restart:
+                    self.pos = 0
+                    self._suffix = b''
+                    stream.seek(0)
+                self._file = identity
+                self._seen = None
                 while True:
                     line = stream.readline()
                     if not line or not line.endswith(b'\n'):
+                        self._seen = identity, stat.st_size, stat.st_mtime_ns
                         break
                     self.pos = stream.tell()
+                    self._suffix = line[-64:]
                     try:
                         value = json.loads(line)
                         if isinstance(value, dict): records.append(value)
-                    except (ValueError, UnicodeError):
+                    except (ValueError, UnicodeError, RecursionError):
                         continue
-            return records
+                    if limit is not None and len(records) >= limit:
+                        break
         except OSError:
-            return []
+            pass
+        return records
 
 
 class ChoiceOfferVisit:
@@ -315,6 +385,7 @@ class DisplayPolicy:
         self.headliner = None
         self.native_tracking = False
         self.offer_id = None
+        self.live_session = self.live_recovery = None
         self.choice_kind = None
         self.appearance_at = None
         self.recommendation_visit = ChoiceOfferVisit(log)
@@ -345,7 +416,13 @@ class DisplayPolicy:
             closed = self.recommendation_visit.closed_hand
             if closed and (kind != closed[2] or kind == 'stat_shard'):
                 self.recommendation_visit.closed_hand = None
-        new_page = (not self.native_tracking or self.offer_id != offer_id or self.window != state)
+        session, recovery = event.get('liveSession'), event.get('liveRecovery')
+        new_page = (not self.native_tracking or self.offer_id != offer_id or self.window != state
+                    or (session is not None and self.live_session is not None and session != self.live_session))
+        if new_page or session is not None:
+            self.live_session = session
+        if new_page or recovery is not None:
+            self.live_recovery = recovery
         retired = new_page or (kind == 'stat_shard' and kind != self.choice_kind)
         same_hand = (not new_page and state == 'OPEN' and kind == self.choice_kind and kind != 'stat_shard'
                      and self.recommendation_visit.agrees_with_observation(offer_id, slots))
@@ -364,8 +441,16 @@ class DisplayPolicy:
             self.choice_partial_at = None
         keep_confirmed = ((partial and stamp-self.choice_partial_at <= self.PARTIAL_OCR_GRACE)
                           or (blank and stamp-self.choice_blank_at <= self.BLANK_OCR_GRACE))
-        effective_slots = ([list(slot) for slot in self.recommendation_visit.observation[1]]
-                           if keep_confirmed else slots)
+        if keep_confirmed:
+            # Statistics can already show a reroll while the light still awaits
+            # its second read. Never restore titles from that older light.
+            previous = self.window_slots
+            keep_confirmed = (len(previous) == len(slots)
+                              and all(len(old) == 1 and (not new or new == old)
+                                      for old, new in zip(previous, slots))
+                              and ((self.pick or {}).get('slots') == previous
+                                   or self.recommendation_visit.agrees_with_observation(offer_id, previous)))
+        effective_slots = self.window_slots if keep_confirmed else slots
         changed = new_page or self.window_slots != effective_slots or self.choice_kind != kind
         # A contradictory name must cancel a pause even if the last observation was all blank.
         invalidated = (retired or (self.choice_detection_gap and not same_hand)
@@ -392,6 +477,13 @@ class DisplayPolicy:
             self.revision += 1
         return invalidated
 
+    def matches_hand(self, event):
+        # Earlier replies have only the per-hand UUID. Where the producer
+        # supplies a session or recovery token, the detector must agree.
+        return (self.window == 'OPEN' and event.get('offerId') == self.offer_id
+                and (event.get('liveSession') is None or event['liveSession'] == self.live_session)
+                and (event.get('liveRecovery') is None or event['liveRecovery'] == self.live_recovery))
+
     def advice(self, event, now):
         if event.get('event') == 'game_end':
             self.recommendation_visit.retire()
@@ -400,8 +492,7 @@ class DisplayPolicy:
         if self.native_tracking:
             # A delayed worker reply has no authority over what is on screen.
             stamp = event.get('capturedAt')
-            if (self.window == 'OPEN' and self.choice_kind != 'stat_shard'
-                    and event.get('offerId') == self.offer_id
+            if (self.matches_hand(event) and self.choice_kind != 'stat_shard'
                     and isinstance(stamp, (int, float)) and stamp >= self.pick_at
                     and (event.get('winrate') or (event.get('slots') and 'candidates' in event))):
                 self.pick, self.pick_at = event, stamp
@@ -482,6 +573,7 @@ class DisplayPolicy:
         self.window = self.offer_changed_at = None
         self.window_slots = []
         self.offer_id = self.choice_kind = None
+        self.live_session = self.live_recovery = None
         if self.native_tracking:
             self.window_at = max(self.window_at, now)
 

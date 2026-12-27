@@ -35,7 +35,7 @@ class OverlayModeGate(unittest.TestCase):
         self.env = dict(policy=self.p, sh=self.sh, last_state=None, state_visit=0,
                         next_settings_check=1000, **{name:Mock() for name in (
                             "guide", "status_badge", "time", "log", "previous_page", "next_page",
-                            "game_window", "DraftWindow", "ScoreboardProbe", "pump",
+                            "game_window", "DraftWindow", "ScoreboardProbe", "pump", "_manual_hold",
                             "state_tail", "advice_tail", "detector_tail", "foreground_target")})
 
     def step(self, *states, now=100, observations=(), advice=()):
@@ -85,6 +85,7 @@ class OverlayModeGate(unittest.TestCase):
                                    observations=[self.offer()], advice=[reply]))
         self.sh.hide.assert_called_once()
         self.env["guide"].hide.assert_called_once()
+        self.env["_manual_hold"].close.assert_called_once_with()
         self.env["guide"].book.poll.assert_called_once_with(self.env["guide"],False,None,False)
         self.env["status_badge"].update.assert_called_once_with(None,self.p,101,False)
         for page in ("previous_page", "next_page"):

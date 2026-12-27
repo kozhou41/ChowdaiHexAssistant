@@ -39,6 +39,17 @@ function checkResources(folder, format, data) {
     if (r.heroes[id]?.name !== hero.name) throw Error('Mismatched champion');
 }
 
+// Mirror data_snapshot.verified for the optional reviewed_playbooks.project
+// attachment. Older releases without either field remain valid.
+function checkReviewedPlaybooks(data) {
+  const guides = data.reviewedPlaybooks, meta = data.meta;
+  if (!('reviewedPlaybooks' in data) && !('reviewedPlaybooksSha256' in meta)) return;
+  if (!guides || typeof guides !== 'object' || Array.isArray(guides) ||
+      (guides.revision ?? null) !== (meta.knowledgeBaseRevision ?? null) ||
+      crypto.createHash('sha256').update(canonical(guides)).digest('hex') !== meta.reviewedPlaybooksSha256)
+    throw Error('Cached guide projection differs from its statistics publication');
+}
+
 function observedCardDigest(augments, resources) {
   const normal = resources ? [] : read(path.join(baseline, 'augment-names.json')).filter(card => (card.mode || 'normal') === 'normal');
   const known = new Map(normal.map(card => [String(card.id), card]));
@@ -103,6 +114,7 @@ function select() {
       }
       const data = values['winrate.json'], meta = data.meta;
       checkResources(folder, pointer.format, data);
+      checkReviewedPlaybooks(data);
       const overview = values['hero-overview.json'].meta;
       if (!compatiblePatch(data, embedded.meta) ||
           ['patch', 'snapshotAt', 'sourceSeq'].some(key => meta[key] !== pointer[key] || meta[key] !== overview[key]) ||

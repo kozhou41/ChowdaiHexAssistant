@@ -31,3 +31,5 @@ Windows、.NET Framework、WPF、PowerShell 和简体中文 OCR 由系统提供�
 ## 游戏内容
 
 《英雄联盟》的名称、标志、图标、插画、声音和其他相关素材归各自权利人所有。本项目由玩家独立制作，与 Riot Games 和腾讯游戏无隶属关系，未获得其官方背书。项目对素材来源的说明不代表获得其再分发授权。
+
+首页背景使用 [嚎哭深渊插画（03FR009）](https://dd.b.pvp.net/latest/set3/en_us/img/cards/03FR009-full.png) 的裁切版本。原图归 Riot Games 所有。

@@ -431,8 +431,25 @@ internal static partial class LeagueAutoStart {
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inheritHandle, uint pid);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr handle, uint flags, StringBuilder path, ref uint length);
 
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
+
+    // Only poll the named worker for exit. Do not enumerate every process
+    // for each worker on the UI heartbeat, or keep handles across restarts.
+    internal static bool? WorkerRunning(int pid) {
+        if (pid <= 0) return false;
+        IntPtr handle = OpenProcess(0x00100000, false, (uint)pid); // SYNCHRONIZE
+        if (handle == IntPtr.Zero) return null;
+        try {
+            switch (WaitForSingleObject(handle, 0)) {
+                case 0: return false;
+                case 258: return true; // WAIT_TIMEOUT
+                default: return null;
+            }
+        } finally { CloseHandle(handle); }
+    }
+
     internal struct LeagueProcesses {
-        internal bool Client;
+        internal bool Client, Complete;
         internal int MainPid, GamePid;
         internal bool Present { get { return Client || GamePid != 0; } }
 
@@ -442,7 +459,7 @@ internal static partial class LeagueAutoStart {
         }
     }
 
-    static bool ReadLeagueProcesses(uint session, int trackedMain, List<string> images, out LeagueProcesses processes) {
+    internal static bool ReadLeagueProcesses(uint session, int trackedMain, List<string> images, out LeagueProcesses processes) {
         processes = new LeagueProcesses();
         IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
         if (snapshot == new IntPtr(-1)) return false;
@@ -481,7 +498,8 @@ internal static partial class LeagueAutoStart {
             // A partial enumeration or a matching PID with unreadable session is inconclusive.
             bool complete = Marshal.GetLastWin32Error() == 18;
             if (!complete || uncertainMain) processes.MainPid = 0;
-            return processes.Present || (!unresolvedSession && complete);
+            processes.Complete = !unresolvedSession && complete;
+            return processes.Present || processes.Complete;
         } finally { CloseHandle(snapshot); }
     }
 

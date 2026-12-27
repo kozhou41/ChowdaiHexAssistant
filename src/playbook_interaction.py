@@ -1,4 +1,4 @@
-"""In-game route controls. Poll edges only, never register or consume game keys."""
+"""In-game route controls. React to state changes without consuming game keys."""
 
 
 BOOK_KEY = 0xC0
@@ -53,8 +53,9 @@ class GuideInput:
         if 0x1B in pressed:
             self.close()
         elif not tab and entry:
-            self.visit += 1
-            self.pinned, self.held, self.deferred = True, False, False
+            if not self.pinned:
+                self.visit += 1
+                self.pinned, self.held, self.deferred = True, False, False
         elif not new_owner and not tab and not blocked and (BOOK_KEY in pressed or self.deferred):
             self.deferred = False
             if self.pinned:

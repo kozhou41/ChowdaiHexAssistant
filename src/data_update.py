@@ -12,7 +12,6 @@ import math
 import os
 import re
 import ssl
-import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -41,38 +40,11 @@ DATA_CHECKS = 5
 
 
 def installed_game_build():
-    """Read the on-disk game build independently of the statistics source."""
+    # Keep the updater usable on standalone data builds without a League install.
     if os.name != 'nt':
         return None
-    import ctypes
-    from ctypes import wintypes
-    from game_cfg import find_cfg
-
-    try:
-        config = find_cfg()
-        if not config:
-            return None
-        executable = str(Path(config).parent.parent / 'League of Legends.exe')
-        version = ctypes.WinDLL('version', use_last_error=True)
-        version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
-        version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
-        version.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
-        version.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
-        size = version.GetFileVersionInfoSizeW(executable, None)
-        if not size:
-            return None
-        buffer = ctypes.create_string_buffer(size)
-        fixed, length = ctypes.c_void_p(), wintypes.UINT()
-        if not version.GetFileVersionInfoW(executable, 0, size, buffer):
-            return None
-        if not version.VerQueryValueW(buffer, '\\', ctypes.byref(fixed), ctypes.byref(length)) or length.value < 16:
-            return None
-        signature, _, high, low = ctypes.cast(fixed, ctypes.POINTER(wintypes.DWORD * 4)).contents
-        if signature == 0xFEEF04BD:
-            return '.'.join(map(str, (high >> 16, high & 65535, low >> 16, low & 65535)))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return None
+    from game_cfg import installed_game_build as read_build
+    return read_build()
 
 
 def atomic(path, value):
@@ -439,8 +411,9 @@ def normalize(latest, raw, baseline, overview, catalog, game_build=None, *, reso
         if len(excluded) == len(augments):
             raise ValueError('No compatible observed augment identities')
         provenance['excludedAugments'] = len(excluded)
-        augments = {k: v for k, v in augments.items() if k not in excluded}
-        pairs = {k: {a: r for a, r in values.items() if a not in excluded} for k, values in pairs.items()}
+        if excluded:
+            augments = {k: v for k, v in augments.items() if k not in excluded}
+            pairs = {k: {a: r for a, r in values.items() if a not in excluded} for k, values in pairs.items()}
     wr = {'meta': provenance,
           'heroes': {k: {'name': r['name'], 'wr': r['win_rate'], 'games': r['games']} for k, r in heroes.items()},
           'augments': {k: {'name': r['name'], 'rarity': r['rarity']} for k, r in augments.items()},
@@ -472,11 +445,28 @@ def game_busy(output=OUT):
     """Conservative idle guard. Unknown/unreadable state defers activation."""
     try:
         state_path = output / 'states.jsonl'
-        if state_path.exists():
-            with state_path.open('rb') as stream:
-                stream.seek(max(0, state_path.stat().st_size - 16384))
-                state = json.loads(stream.read().splitlines()[-1])
-            if time.time() - state['wall'] < 30 and state.get('state') in ('champ_select', 'loading', 'waiting', 'in_game', 'death'):
+        try:
+            source = state_path.open('rb')
+        except FileNotFoundError:
+            source = None  # Standalone updater before the first desktop run.
+        if source is not None:
+            with source:
+                length = source.seek(0, 2)
+                start = max(0, length - 16384 - 1)
+                source.seek(start)
+                tail = source.read(length - start)
+            # Do not switch data on the strength of a torn idle record, or
+            # a valid-looking suffix whose start is outside the read window.
+            if len(tail) != length - start or not tail.endswith(b'\n'):
+                return True
+            boundary = tail.rfind(b'\n', 0, len(tail)-1)
+            if boundary < 0 and (start or len(tail) > 16384):
+                return True
+            state = json.loads(tail[boundary+1:])
+            if (not isinstance(state, dict) or not isinstance(state.get('state'), str)
+                    or type(state.get('wall')) not in (int, float) or not math.isfinite(state['wall'])):
+                return True
+            if time.time() - state['wall'] < 30 and state['state'] in ('champ_select', 'loading', 'waiting', 'in_game', 'death'):
                 return True
         if os.name == 'nt':
             import ctypes
@@ -506,17 +496,23 @@ def game_busy(output=OUT):
             finally:
                 kernel.CloseHandle(handle)
         return False
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError, OverflowError):
         return True
 
 
-def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
-    baseline = read(baseline_dir / 'winrate.json')
+def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None, *, _consume=False):
+    # Only run() transfers ownership of its temporary downloads. External
+    # publishers can reuse their input map, including on validation failure.
+    if not _consume:
+        raw_bytes = dict(raw_bytes)
+    # Only the embedded provenance is used below; do not retain all champion
+    # and augment rows alongside the downloaded batch.
+    baseline = {'meta': read(baseline_dir / 'winrate.json')['meta']}
     overview = read(baseline_dir / 'hero-overview.json')
     resources, images = None, {}
     if 'resources' in latest.get('knowledge_base', {}):
         import resource_update
-        resources, images = resource_update.decode(latest, raw_bytes.get(resource_update.FILE))
+        resources, images = resource_update.decode(latest, raw_bytes.pop(resource_update.FILE, None))
         catalog = resource_update.catalog(resources)
         reference = resources
     else:
@@ -524,11 +520,15 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
         reference = read(baseline_dir / 'game-reference.json')
     raw = {}
     for name in NAMES:
-        content = raw_bytes[name]; expected = latest['files'][name]
+        content = raw_bytes.pop(name); expected = latest['files'][name]
         if len(content) != expected['size'] or hashlib.sha256(content).hexdigest() != expected['sha256']:
             raise ValueError('Source integrity failed: ' + name)
         raw[name] = load_source(content)
+        del content
     wr, overview, rows = normalize(latest, raw, baseline, overview, catalog, game_build, resources=resources)
+    # The equipment projection and source audit need only the metadata.
+    source_meta = raw['meta.json']
+    del raw
     if resources is None:
         check_resources(wr['augments'], {str(c['id']): c for c in catalog if c.get('mode', 'normal') == 'normal'},
                         baseline_dir)
@@ -545,7 +545,7 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
                       identityScope=('published-resources' if resources is not None
                                      else 'knowledge-base-reviewed' if has_proof else 'local-catalog-only'))
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ImportError, RecursionError):
-        equipment = playbook_equipment.project(latest, raw_bytes, raw['meta.json'], wr,
+        equipment = playbook_equipment.project(latest, raw_bytes, source_meta, wr,
                                                baseline_dir.parent.parent / 'dist/assets/item')
         if equipment:
             wr['playbookEquipment'] = equipment
@@ -555,6 +555,7 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
         wr['reviewedPlaybooks'] = reviewed_playbooks.project(
             latest, raw_bytes.get(reviewed_playbooks.FILE), wr, baseline_dir)
         wr['meta']['reviewedPlaybooksSha256'] = reviewed_playbooks.digest(wr['reviewedPlaybooks'])
+    raw_bytes.clear()
     # Two revisions of the same source batch have no inherent order. Record
     # which embedded publication was present when this feed revision was verified.
     base_meta = baseline['meta']
@@ -591,18 +592,34 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None):
                       patch=latest['patch'], window=latest['window'], files={}, validatedRows=rows)
     for name, data in images.items():
         atomic_bytes(folder / name, data)
+    images.clear()
     for name, value in zip(FILES, (wr, overview)):
         atomic(folder / name, value)
         content = (folder / name).read_bytes()
         descriptor['files'][name] = {'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+    del wr, overview
     atomic(folder / 'source-manifest.json', latest)
-    atomic(folder / 'source-meta.json', raw['meta.json'])
+    atomic(folder / 'source-meta.json', source_meta)
     atomic(folder / 'descriptor.json', descriptor)
     verified(descriptor, cache, baseline_dir)
     return descriptor
 
 
-def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_build=None):
+def _change_kind(current, incoming):
+    # Same sample time can still contain corrected statistics. Compare the pinned
+    # upstream files, not the wrapper revision which also covers resource review.
+    if any(current.get(key) != incoming.get(key) for key in ('patch', 'snapshotAt', 'sourceSeq')):
+        return 'snapshot'
+    left, right = current.get('sourceFiles'), incoming.get('sourceFiles')
+    if not all(isinstance(table, dict) and all(
+            isinstance(table.get(name), dict) and
+            re.fullmatch('[a-f0-9]{64}', str(table[name].get('sha256', '')))
+            for name in NAMES) for table in (left, right)):
+        return 'package'
+    return 'metadata' if all(left[k]['sha256'] == right[k]['sha256'] for k in NAMES) else 'revision'
+
+
+def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_build=None, *, report=None):
     _, _, meta = verified(descriptor, cache, baseline_dir)
     if meta.get('dataChecks') != DATA_CHECKS:
         raise ValueError('Staged data needs revalidation before activation')
@@ -624,10 +641,13 @@ def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_bu
     if busy():
         atomic(cache / 'pending.json', descriptor)
         return 'pending-idle'
+    change = _change_kind(current, meta)
     if pointer:
         atomic(cache / 'previous.json', pointer)
     # One commit point publishes both tables. Never modify the active version files.
     atomic(cache / 'active.json', descriptor)
+    if report is not None:
+        report['change'] = change
     with contextlib.suppress(OSError):
         (cache / 'pending.json').unlink()
     return 'updated'
@@ -686,7 +706,10 @@ def _history_row(status, *, stored=False):
             if status.get('reason') == label or any(w in detail for w in words):
                 reason = label
                 break
-    return dict(at=at, state=code, patch=patch, seq=seq, reason=reason)
+    row = dict(at=at, state=code, patch=patch, seq=seq, reason=reason)
+    if code == 'updated' and status.get('change') in ('snapshot', 'metadata', 'revision', 'package'):
+        row['change'] = status['change']
+    return row
 
 
 def _write_history(cache, status, record):
@@ -729,6 +752,8 @@ def save_status(state,cache,baseline_dir,game_build, *, record=False):
             _,_,meta=verified(read(cache/name),cache,baseline_dir)
             break
         except (OSError,ValueError,KeyError,TypeError):pass
+    if state.get('state') != 'updated':
+        state.pop('change', None)
     state['installed']={k:meta.get(k) for k in ('patch','sourceSeq','snapshotAt','window','balanceScope')}
     coverage=statistics_coverage(meta,game_build)
     state['statisticsCoverage']=coverage
@@ -791,7 +816,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
     activated = False
     if not prepare_only and (cache / 'pending.json').exists():
         try:
-            result = activate(read(cache / 'pending.json'), cache, baseline_dir, busy, game_build)
+            result = activate(read(cache / 'pending.json'), cache, baseline_dir, busy, game_build, report=state)
             state.update(state=result, error=None)
             if result in ('updated', 'current'):
                 # A prior run may have stopped between committing active.json
@@ -826,7 +851,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
                 raise ValueError('Invalid knowledge-base release revision')
             release_path = 'releases/' + revision + '/'
         state['upstream'] = {k:latest.get(k) for k in ('patch','seq','snapshot_at')}
-        baseline = read(baseline_dir / 'winrate.json')
+        baseline = {'meta': read(baseline_dir / 'winrate.json')['meta']}
         manifest_valid(latest, baseline, game_build)
         current = baseline['meta']
         for name in ('active.json','previous.json'):
@@ -852,6 +877,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             if public_feed and not resource_info and len(equipment) != len(playbook_equipment.TABLES):
                 raise ValueError('Incomplete equipment data in GitHub release')
             raw.update(equipment)
+            del equipment
             info = reviewed_playbooks.descriptor(latest)
             if public_feed and not resource_info and not info:
                 raise ValueError('Missing reviewed guides in GitHub release')
@@ -865,8 +891,8 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
                 raw[resource_update.FILE] = download(release_path + resource_update.FILE, resource_info)
             if info:
                 raw[reviewed_playbooks.FILE] = download(release_path + reviewed_playbooks.FILE, info)
-            descriptor = publish(latest, raw, cache, baseline_dir, game_build)
-            result = activate(descriptor, cache, baseline_dir, (lambda: True) if prepare_only else busy, game_build)
+            descriptor = publish(latest, raw, cache, baseline_dir, game_build, _consume=True)
+            result = activate(descriptor, cache, baseline_dir, (lambda: True) if prepare_only else busy, game_build, report=state)
         if result in ('updated', 'current') and not prepare_only:
             _retire_idle(cache, busy)
         state.update(state=result, checkedAt=datetime.now(timezone.utc).isoformat(), nextCheck=time.time() + INTERVAL,

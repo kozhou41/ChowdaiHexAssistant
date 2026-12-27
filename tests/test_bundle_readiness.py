@@ -61,7 +61,7 @@ class BundleReadiness(unittest.TestCase):
                         '/out:' + str(output), str(path), *extra], check=True,
                        cwd=self.root, creationflags=subprocess.CREATE_NO_WINDOW)
 
-    def fixture(self, bad_id=False, omit='', omit_from_zip=''):
+    def fixture(self, bad_id=False, omit='', omit_from_zip='', *, with_manifest=True):
         # The tiny stand-in writes just the expected test files. Omission simulates
         # a resource disappearing between decoder exit and cache publication.
         worker = self.root / 'worker.exe'
@@ -81,7 +81,14 @@ class BundleReadiness(unittest.TestCase):
                     z.writestr(name, bytes([1, 2, 3]))
         self.digest = hashlib.sha256(payload.read_bytes()).hexdigest()
         (self.root / 'id.txt').write_text('0' * 64 if bad_id else self.digest, encoding='ascii')
-        self.compile(self.exe, HARNESS, str(LAUNCHER),
+        resources = []
+        if with_manifest:
+            with zipfile.ZipFile(payload) as z:
+                checks = [hashlib.sha256(z.read(name)).hexdigest() + '  ' + name
+                          for name in z.namelist() if name.endswith(('.exe', '.js', '.py'))]
+            (self.root / 'checks.txt').write_text('\n'.join(checks) + '\n', encoding='ascii')
+            resources.append('/resource:checks.txt,Rune.app.sha256')
+        self.compile(self.exe, HARNESS, str(LAUNCHER), *resources,
                      '/reference:System.IO.Compression.dll',
                      '/resource:payload.zip,Rune.payload.zip', '/resource:id.txt,Rune.payload.id')
 
@@ -108,6 +115,21 @@ class BundleReadiness(unittest.TestCase):
     def test_verify_install_rejects_incomplete_zip_with_valid_digest(self):
         self.fixture(omit_from_zip='mvp/vision/game_states.py')
         self.assertIn('game_states.py', self.prepare(2, verify_install=True))
+
+    def test_verify_rejects_missing_runtime_manifest(self):
+        self.fixture(with_manifest=False)
+        self.assertIn('缺少程序校验清单', self.prepare(2, verify_install=True))
+
+    def test_cache_repairs_same_size_corruption(self):
+        self.fixture()
+        folder = Path(self.prepare())
+        for name in ('runtime/node/node.exe', 'runtime/python/pythonw.exe', 'mvp/vision/game_states.py'):
+            with self.subTest(name=name):
+                target = folder / name
+                before = target.read_bytes()
+                target.write_bytes(bytes(len(before)))
+                self.assertEqual(Path(self.prepare()), folder)
+                self.assertEqual(target.read_bytes(), before)
 
     def test_cache_hit_and_repair(self):
         self.fixture()

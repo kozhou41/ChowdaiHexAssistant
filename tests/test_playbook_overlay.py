@@ -469,10 +469,23 @@ class GameCursorTests(unittest.TestCase):
             info = ptr._obj
             self.assertEqual(info.cbSize, win.ctypes.sizeof(win.CURSORINFO))
             info.flags, info.hCursor = self.flags, self.cursor
-            info.ptScreenPos = win.wt.POINT(-180, 400)
+            info.ptScreenPos = win.wt.POINT(*self.point)
             return True
 
         self.api.GetCursorInfo.side_effect = cursor_info
+        self.api.GetCursor.side_effect = lambda: self.cursor
+        self.api.IsChild.return_value = False
+        self.point = (-180,400)
+        self.arrow, self.hand = 32512, 32649  # mock game-provided handles
+        def bounds(hwnd, ptr):
+            ptr._obj.right, ptr._obj.bottom = 3840, 2160
+            return True
+        def origin(hwnd, ptr):
+            ptr._obj.x, ptr._obj.y = -1920, 0
+            return True
+        self.api.GetClientRect.side_effect = bounds
+        self.api.ClientToScreen.side_effect = origin
+        self.api.SetCursor.side_effect = lambda h: setattr(self, 'cursor', h)
         panel = self.panel = win.Panel.__new__(win.Panel)
         panel.hwnd = 222
         panel.target_hwnd = panel.game = 111
@@ -496,6 +509,7 @@ class GameCursorTests(unittest.TestCase):
         self.api.SetCursor.assert_not_called()
         handle, self.cursor = self.cursor, 123  # desktop pointer seen over the overlay
         for control in (333, 444):
+            self.cursor = 123
             self.assertEqual(self.enter(control), 1)
             self.api.SetCursor.assert_called_with(handle)
             p.tick()
@@ -542,25 +556,30 @@ class GameCursorTests(unittest.TestCase):
         native = self.cursor
         self.enter(555)
         self.api.SetCursor.reset_mock()
-        self.cursor = self.win.SYSTEM_ARROW
+        self.cursor = self.arrow
         p.tick()
         self.api.SetCursor.assert_called_once_with(native)
         self.cursor = native
         p.tick()
         self.api.SetCursor.assert_called_once_with(native)
 
-    def test_default_arrow_cannot_replace_a_known_cursor_for_the_same_game(self):
+    def test_game_can_switch_from_hidden_to_any_stock_or_custom_cursor(self):
         p = self.panel
+        self.flags, self.cursor = 0, None
         p.tick()
-        native, self.cursor = self.cursor, self.win.SYSTEM_ARROW
-        p.tick()
-        self.enter()
-        self.api.SetCursor.assert_called_once_with(native)
-        self.api.WindowFromPoint.return_value = 111
-        self.cursor = 456
-        p.tick()
-        self.enter()
-        self.api.SetCursor.assert_called_with(456)
+        for actual in (self.arrow, self.hand, 456, self.arrow):
+            self.api.WindowFromPoint.return_value = 111
+            self.flags, self.cursor = 1, actual
+            p.tick()
+            self.api.SetCursor.reset_mock()
+            self.enter()
+            self.api.SetCursor.assert_not_called()
+            self.cursor = 999
+            p.tick()
+            self.api.SetCursor.assert_called_once_with(actual)
+            self.enter()
+            p.tick()
+            self.api.SetCursor.assert_called_once_with(actual)
 
     def test_software_pointer_remains_hidden_only_on_this_game_control(self):
         p = self.panel
@@ -627,15 +646,200 @@ class GameCursorTests(unittest.TestCase):
             self.assertEqual(p._pressed, 333)
             p._wndproc(333, self.win.WM_LBUTTONUP, 0, 0x00190019)
             self.assertEqual(p.take_actions(), [action])
+        # Returning to the client must discard the game sample and leave
+        # visible client controls and the desktop pointer alone.
         p.target_kind = 'client'
-        p.show_image(image, hotspots={'dismiss': rect})
+        self.api.SetCursor.reset_mock()
+        self.api.GetCursorInfo.reset_mock()
+        self.assertTrue(p.show_image(image, hotspots={'dismiss': rect}))
         self.assertFalse(p.preserve_game_cursor)
         self.assertIsNone(p._game_cursor)
         self.assertEqual(self.enter(), 99)
+        p._wndproc(333, self.win.WM_LBUTTONDOWN, 0, 0)
+        self.assertTrue(p.show_image(image, hotspots={'dismiss': rect}))
+        self.assertEqual(p._pressed, 333)
+        p._wndproc(333, self.win.WM_LBUTTONUP, 0, 0x00190019)
+        self.assertEqual(p.take_actions(), ['dismiss'])
+        p.tick()
+        self.api.SetCursor.assert_not_called()
+        self.api.GetCursorInfo.assert_not_called()
 
-    def test_hidden_suppressed_or_missing_pointer_never_restored(self):
+    def test_first_hit_with_no_game_sample_never_substitutes_a_pointer(self):
+        p = self.panel
+        for action in ('open-book', 'dismiss', 'prev', 'next', 'route-1',
+                       'gear-0', 'shop-routes', 'policy-auto'):
+            with self.subTest(action=action):
+                p._controls = {333: (action, (0, 0, 40, 40))}
+                p._game_cursor = None
+                self.api.SetCursor.reset_mock()
+                for current in (self.arrow, self.hand, 12345):
+                    self.cursor = current
+                    self.assertEqual(self.enter(), 1)
+                    p.tick()
+                    self.assertIsNone(p._game_cursor)
+                self.api.SetCursor.assert_not_called()
+
+    def test_only_game_client_area_and_same_process_children_are_trusted(self):
+        p = self.panel
+        p.tick()
+        self.api.WindowFromPoint.return_value = 555
+        self.api.IsChild.return_value = True
+        self.cursor = 987
+        p.tick()
+        self.assertEqual(p._game_cursor, ((111,7),987))
+        self.pid.side_effect = lambda hwnd: 7 if hwnd==111 else 8
+        p.tick()
+        self.assertIsNone(p._game_cursor)
+        self.api.WindowFromPoint.return_value = 111
+        self.point = (0, -1)
+        p.tick()
+        self.assertIsNone(p._game_cursor)
+        self.cursor = 888
+        self.enter()
+        self.api.SetCursor.assert_not_called()
+
+    def test_direct_entry_borrows_only_an_active_game_sample(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        p._controls = {333: ('open-book', (0, 0, 40, 40))}
+        peer = copy(p)
+        peer.hwnd = 567
+        peer._controls = {555: ('dismiss', (0, 0, 15, 15))}
+        peer._game_cursor = ((111, 7), 12345)
+        self.cursor = self.arrow
+        with patch.object(w, '_panels', [p, peer]):
+            self.enter()
+            self.api.SetCursor.assert_called_once_with(12345)
+            for key, value in (('backgrounded', True), ('target_kind', 'client'),
+                               ('_painted_owner', (111, 9)), ('visible', False)):
+                before = getattr(peer, key)
+                setattr(peer, key, value)
+                p._game_cursor = None
+                self.api.SetCursor.reset_mock()
+                self.enter()
+                self.api.SetCursor.assert_not_called()
+                self.assertIsNone(p._game_cursor)
+                setattr(peer, key, before)
+
+    def test_game_pointer_change_reaches_peers_before_their_next_tick(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        peer = copy(p)
+        peer.hwnd = 567
+        peer._controls = {555: ('dismiss', (0, 0, 15, 15))}
+        peer._game_cursor = ((111, 7), 12345)
+        with patch.object(w, '_panels', [p,peer]):
+            self.cursor = self.hand
+            p.tick()
+            self.api.WindowFromPoint.return_value = 555
+            self.cursor = self.arrow
+            peer._wndproc(555, w.WM_SETCURSOR, 555, 1)
+            self.api.SetCursor.assert_called_once_with(self.hand)
+
+    def test_global_match_does_not_imply_this_thread_owns_the_game_pointer(self):
+        # WM_SETCURSOR can run before the cursor switches input queues.
+        p = self.panel
+        for action in ('shop-routes', 'gear-0', 'open-book', 'dismiss', 'route-1'):
+            for native in (0x123456, self.hand, self.arrow, None):
+                with self.subTest(action=action, native=native):
+                    p._controls = {333: (action, (0, 0, 40, 40))}
+                    self.api.WindowFromPoint.return_value = 111
+                    self.flags, self.cursor = int(native is not None), native
+                    p.tick()
+                    local = [self.hand if native == self.arrow else self.arrow]
+                    self.api.GetCursor.side_effect = lambda: local[0]
+                    self.api.SetCursor.side_effect = lambda h: local.__setitem__(0, h)
+                    self.api.SetCursor.reset_mock()
+                    self.assertEqual(self.enter(), 1)
+                    self.assertEqual(local[0], native)
+                    self.api.SetCursor.assert_called_once_with(native)
+                    p.tick()
+                    self.api.SetCursor.assert_called_once_with(native)
+        self.api.ShowCursor.assert_not_called()
+
+    def test_transient_hide_on_shop_does_not_erase_game_cursor_for_badge(self):
+        from copy import copy
+        p, w = self.panel, self.win
+        badge = copy(p)
+        badge.hwnd = 777
+        badge._controls = {555: ('open-book', (0, 0, 76, 76))}
+        with patch.object(w, '_panels', [p, badge]):
+            native = self.cursor
+            p.tick()
+            self.flags, self.cursor = 0, None
+            self.assertEqual(self.enter(444), 1)
+            self.assertEqual(p._game_cursor, ((111, 7), native))
+            self.assertEqual(badge._game_cursor, p._game_cursor)
+            self.flags, self.cursor = 1, self.arrow
+            self.api.WindowFromPoint.return_value = 555
+            badge._wndproc(555, w.WM_SETCURSOR, 555, 1)
+            self.assertEqual(self.cursor, native)
+            # A real game hide is still authoritative.
+            self.api.WindowFromPoint.return_value = 111
+            self.flags, self.cursor = 0, None
+            p.tick()
+            self.assertEqual(badge._game_cursor, ((111, 7), None))
+            self.flags, self.cursor = 1, self.arrow
+            self.enter()
+            self.assertIsNone(self.cursor)
+            self.api.ShowCursor.assert_not_called()
+
+    def test_captured_shop_drag_does_not_override_another_window(self):
+        w, p = self.win, self.panel
+        p.tick()
+        self.enter()
+        p._wndproc(333, w.WM_LBUTTONDOWN, 0, 0)
+        self.api.WindowFromPoint.return_value = 777
+        self.cursor = self.arrow
+        self.api.SetCursor.reset_mock()
+        p.tick()
+        self.assertIsNone(p._game_cursor)
+        p._wndproc(333, w.WM_LBUTTONUP, 0, 0xffff0005)
+        self.assertFalse(p.take_actions())
+        self.api.SetCursor.assert_not_called()
+
+    def test_control_outside_game_bounds_invalidates_peers(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        peer = copy(p)
+        peer.hwnd = 567
+        peer._controls = {555: ('dismiss', (0, 0, 15, 15))}
+        with patch.object(w, '_panels', [p,peer]):
+            for point, flags in (((0,-1),1), ((-180,-1),0)):
+                self.api.WindowFromPoint.return_value = 111
+                self.cursor, self.flags, self.point = 999, 1, (-180,400)
+                p.tick()
+                self.assertEqual(peer._game_cursor, ((111,7),999))
+                self.cursor, self.flags, self.point = self.arrow, flags, point
+                self.enter()
+                self.assertIsNone(peer._game_cursor)
+                self.flags, self.point = 1, (-180,400)
+                self.enter()
+                self.api.SetCursor.assert_not_called()
+
+    def test_passive_artwork_does_not_erase_a_valid_native_pointer(self):
+        from copy import copy
+        w, p = self.win, self.panel
+        p.tick()
+        native = self.cursor
+        peer = copy(p)
+        peer.hwnd = 777
+        peer.preserve_game_cursor = False
+        peer._game_cursor = None
+        peer._controls = {}
+        with patch.object(w, '_panels', [p, peer]):
+            for hit in (222, 777):
+                self.api.WindowFromPoint.return_value = hit
+                self.cursor = self.arrow
+                p.tick()
+                self.api.SetCursor.assert_not_called()
+                self.enter()
+                self.api.SetCursor.assert_called_once_with(native)
+                self.api.SetCursor.reset_mock()
+
+    def test_suppressed_or_missing_pointer_never_restored(self):
         self.assertEqual(self.enter(), 1)  # entered before any game sample
-        for flags, handle in ((0, 555), (2, 555), (1, None)):
+        for flags, handle in ((2, 555), (1, None)):
             self.api.WindowFromPoint.return_value = 111
             self.flags, self.cursor = 1, 888
             self.panel.tick()

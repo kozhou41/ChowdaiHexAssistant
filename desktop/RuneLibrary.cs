@@ -12,8 +12,12 @@ using System.Windows.Threading;
 
 internal sealed partial class LeagueSkin {
     // Only the visible desktop needs the catalog. Tray-only sessions stay lazy.
+    internal bool EditingPlan { get { return library!=null && library.EditingPlan; } }
+    void EnsureLibrary(){
+        if(library==null)library=new RuneLibrary((Grid)Element("LibraryView"),delegate { return upgrading; });
+    }
     internal void PrepareLibrary(){
-        if(library==null)library=new RuneLibrary((Grid)Element("LibraryView"));
+        EnsureLibrary();
         library.WarmUp();
     }
 }
@@ -98,7 +102,9 @@ internal sealed partial class RuneLibrary {
     string routeId="";
     List<Action> entries;
     int drawn;
-    internal RuneLibrary(Grid host){view=host;}
+    readonly Func<bool> updateActive;
+    internal bool EditingPlan { get { return edit!=null; } }
+    internal RuneLibrary(Grid host,Func<bool> updating=null){view=host;updateActive=updating;}
     static TextBlock Txt(string t,double size=13,string color=White,bool bold=false,int top=0) {return RuneUI.Text(t,size,color,bold,top);}
     static void Put(Grid g,UIElement e,int c=0,int r=0){RuneUI.Put(g,e,c,r);}
     static TextBlock Note(string t,string color=Muted,int margin=5) {

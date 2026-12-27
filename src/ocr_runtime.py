@@ -41,7 +41,7 @@ class WindowsOCR:
         self.engine=OcrEngine.try_create_from_language(Language('zh-Hans-CN'))
         if self.engine is None:raise RuntimeError('Windows 简体中文 OCR 尚未安装')
         self.runner=asyncio.Runner()
-        atexit.register(self.close)
+        self._owner=threading.get_ident()
 
     async def _recognize(self,image):
         bitmap = _bitmap(image)
@@ -52,13 +52,52 @@ class WindowsOCR:
         return self.runner.run(self._recognize(image))
 
     def close(self):
-        self.runner.close()
+        if self.runner is None or threading.get_ident() != self._owner:
+            return
+        runner,self.runner=self.runner,None
+        try:runner.close()
+        finally:self.engine=None
+
+
+class _ThreadCleanup:
+    """Owned only by the thread-local slot, never by the reader or its tasks."""
+    __slots__=('reader',)
+
+    def __init__(self,reader):
+        self.reader=reader
+
+    def close(self):
+        reader,self.reader=self.reader,None
+        if reader is not None:
+            reader.close()
+
+    __del__=close
+
+
+def _remember(reader):
+    # A failed future may retain the reader via a traceback. Its cleanup
+    # token must still die on the worker when that thread's locals are cleared.
+    _local.cleanup=_ThreadCleanup(reader)
+    _local.reader=reader
+    return reader
+
+
+def _close_current():
+    cleanup=getattr(_local,'cleanup',None)
+    if cleanup is not None:
+        del _local.cleanup, _local.reader
+        cleanup.close()
+
+
+# Main-thread shutdown runs before Python tears down asyncio. Do not register
+# bound reader methods here: they would keep every past draft worker alive.
+atexit.register(_close_current)
 
 
 def recognize(image):
     reader=getattr(_local,'reader',None)
     if reader is None:
-        reader=_local.reader=WindowsOCR()
+        reader=_remember(WindowsOCR())
     return reader.recognize(image)
 
 
@@ -74,7 +113,6 @@ def warm_up():
             reader.recognize(sample)
         except Exception:
             # Let the first real read try a new engine after a failed warmup.
-            atexit.unregister(reader.close)
             reader.close()
             raise
-        _local.reader = reader
+        _remember(reader)

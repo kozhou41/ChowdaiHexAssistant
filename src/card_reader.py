@@ -36,7 +36,8 @@ class CardReader:
         if self._pixels is not None and self.clock()-self._at>=.75:
             self._key=self._pixels=self._hits=None
 
-    def read(self,band,factor,mode,band_left,view_left,view_width,frames=None):
+    def read(self,band,factor,mode,band_left,view_left,view_width,frames=None,*,
+             masked_slots=None,assistant_masked=False):
         # Only an exact, complete, very recent result may be reused. Incomplete
         # reads always retry; any pixel change (including a reroll) invalidates it.
         count=len(frames) if frames else 3
@@ -45,22 +46,25 @@ class CardReader:
             return slot_of(offset+x,view_width,frames)
         key=(band.size,factor,mode,band_left,view_left,view_width,tuple(frames or ()))
         self._expire_frame()
-        if key==self._key and self._hits is not None:
+        if not masked_slots and key==self._key and self._hits is not None:
             if self._pixels==band.tobytes():
                 self.metrics.count('ocr_exact_frame_reuse')
                 return [dict(h) for h in self._hits],[],[]
         # No further reuse is possible. Release the previous full band before
         # making any enlarged fallback images, especially on rerolls.
         self.clear()
-        covered=covered_title_slots(band,frames,offset)
+        # The watcher supplies the one-based slots already blacked out in
+        # this very capture. Other callers retain automatic tooltip handling.
+        covered=covered_title_slots(band,frames,offset) if masked_slots is None else masked_slots
         if covered:
             if len(covered)==count:
                 self.clear()
                 return [],[],[]
-            band=band.copy()
-            for slot in covered:
-                x,_,width,_=frames[slot-1]
-                band.paste((0,0,0),(max(0,x-offset),0,min(band.width,x+width-offset),band.height))
+            if masked_slots is None:
+                band=band.copy()
+                for slot in covered:
+                    x,_,width,_=frames[slot-1]
+                    band.paste((0,0,0),(max(0,x-offset),0,min(band.width,x+width-offset),band.height))
         shards = {}
 
         def collect_shards(lines, left=0, scale=1):
@@ -86,7 +90,10 @@ class CardReader:
             hits=[h for h in find_augments(im,lines) if slot_at(h['x']) not in covered]
             del im
         lines2=[]
-        if mode in ('scan','burst') and len(parsed_slots())<count-len(covered):
+        # An assistant mask used to trigger a larger read even with the
+        # remaining slots filled. Keep that audit for uncertain neighbours.
+        weak_visible = assistant_masked and any(h.get('score',0)<.99999 for h in hits)
+        if mode in ('scan','burst') and (len(parsed_slots())<count-len(covered) or weak_visible):
             self.metrics.count('ocr_fallback_frames')
             f2=min(max(2.4,factor),4096/band.width)
             if f2>factor+.01:

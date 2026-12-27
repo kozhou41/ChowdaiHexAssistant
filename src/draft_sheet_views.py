@@ -326,7 +326,7 @@ def _draw_gear(c, gear, top):
 
 def render_right(hero, index, scale):
     routes = _champion_routes(hero)
-    if not routes or scale < .45:
+    if not routes or scale <= 0:
         return None
     index %= len(routes)
     route = routes[index]
@@ -367,5 +367,7 @@ def render_right(hero, index, scale):
     for y, span, line in plan:
         c.text(c.w-span+_MARGIN, y, line, 12, '#c9beaa')
     target = (round(w*output_scale), round(h*output_scale))
+    if min(target) < 1:
+        return None
     artwork = c.image if target == c.image.size else c.image.resize(target, Image.Resampling.LANCZOS)
     return artwork, hits

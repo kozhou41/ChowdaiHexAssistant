@@ -49,6 +49,9 @@ internal sealed partial class LeagueSkin {
     internal readonly SkinButton Primary, Settings;
     internal readonly Button Close, Minimize;
     internal readonly Button CheckAppUpdate;
+    internal Action RequestUpgrade;
+    Version offeredUpgrade;
+    bool upgrading;
     internal readonly string VersionLabel;
     readonly System.Windows.Threading.DispatcherTimer dismissResult =
         new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
@@ -79,6 +82,24 @@ internal sealed partial class LeagueSkin {
     internal string CurrentPage { get; private set; }
     readonly Ellipse signal1, signal2;
     readonly StackPanel statusView, ocrView;
+    // ToolTipOpening is direct. In the WinForms host, string tooltips are
+    // created outside the view and cannot rely on implicit Application styles.
+    static LeagueSkin() {
+        EventManager.RegisterClassHandler(typeof(FrameworkElement),ToolTipService.ToolTipOpeningEvent,
+            new ToolTipEventHandler(StyleDesktopTip));
+    }
+    static void StyleDesktopTip(object sender, ToolTipEventArgs args) {
+        var owner=(FrameworkElement)sender;
+        var text=owner.ToolTip as string;
+        if (String.IsNullOrEmpty(text)) return;
+        var style=owner.TryFindResource("RuneDesktopTip") as Style;
+        if (style==null) return;
+        var tip=new ToolTip { Style=style, Content=text };
+        tip.Closed+=delegate {
+            if (ReferenceEquals(owner.ToolTip,tip)) owner.SetCurrentValue(FrameworkElement.ToolTipProperty,text);
+        };
+        owner.SetCurrentValue(FrameworkElement.ToolTipProperty,tip);
+    }
     internal LeagueSkin() : this(null) { }
     internal LeagueSkin(System.Drawing.Icon icon) {
         using (var stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Rune.skin.xaml")) {
@@ -96,7 +117,11 @@ internal sealed partial class LeagueSkin {
         Button("StarGitHub").Click += delegate {
             if (!OpenRepository()) UpdateMessage("无法打开浏览器，请检查默认浏览器设置。");
         };
-        Button("OpenRelease").Click += delegate { VisitRelease(); };
+        Button("OpenRelease").Click += delegate {
+            if (upgrading || !CheckAppUpdate.IsEnabled) return;
+            if (offeredUpgrade != null && RequestUpgrade != null) RequestUpgrade();
+            else VisitRelease();
+        };
         Title = Text("Title"); Description = Text("Description");
         Primary = new SkinButton(Button("Primary")); Settings = new SkinButton(Button("Settings"));
         Close = Button("Close"); Minimize = Button("Minimize");
@@ -155,6 +180,7 @@ internal sealed partial class LeagueSkin {
         NavCardLayouts.Click+=delegate { ShowPage("card-layouts"); };
         NavAutoLaunch.Click+=delegate { ShowPage("autolaunch"); };
         AutoLaunchStatus(true, "正在定位 LeagueClient.exe…", false, "正在核验");
+        HomeActionInit();
         InitialisePages();
         Button("NavData").Click += delegate { RefreshSyncHistory(); };
         ShowPage("status");
@@ -175,34 +201,274 @@ internal sealed partial class LeagueSkin {
         if (!OpenRelease()) UpdateMessage("无法打开浏览器，请检查默认浏览器设置。");
     }
     internal void BeginVersionCheck() {
+        if (upgrading) return;
         CheckAppUpdate.IsEnabled = false;
+        Button("OpenRelease").IsEnabled = false;
         UpdateMessage("正在检查版本…");
     }
     internal void ShowVersionResult(AssistantUpdate.Result result, bool manual) {
+        if (upgrading) return;
         CheckAppUpdate.IsEnabled = true;
+        CheckAppUpdate.ToolTip="上次检查 "+DateTime.Now.ToString("HH:mm")+"  "+result.Message+"\n独立启动时自动检查，托盘唤回不重复检查。";
         var link = Button("OpenRelease");
+        link.IsEnabled = true;
         if (result.Failed) {
             // A failed retry does not revoke a release already seen in this
             // session. Offer the fixed GitHub page even on a first manual failure.
             if (manual) {
                 if (link.Visibility != Visibility.Visible) {
                     link.Content = "查看发布页";
+                    link.ToolTip = "前往 GitHub 官方发布页";
                     link.Visibility = Visibility.Visible;
                 }
                 UpdateMessage(result.Message);
-            }
+            } else UpdateMessage("程序检查失败，可点击重试");
             return;
         }
-        link.Visibility = result.Available == null ? Visibility.Collapsed : Visibility.Visible;
-        if (result.Available != null) link.Content = "下载新版 " + result.Available;
+        offeredUpgrade = result.Available;
+        DisplayUpgrade();
         if (manual) UpdateMessage(result.Available == null ? result.Message : "");
     }
+    void DisplayUpgrade() {
+        var link = Button("OpenRelease");
+        link.Visibility = offeredUpgrade == null ? Visibility.Collapsed : Visibility.Visible;
+        if (offeredUpgrade == null) return;
+        link.Content = (RequestUpgrade == null ? "下载新版 " : "更新到 ") + offeredUpgrade;
+        link.ToolTip = RequestUpgrade == null ? "前往 GitHub 官方发布页下载新版" :
+            "从 GitHub 下载并校验新版，无需手动删除旧包。";
+    }
+    internal void BeginUpgrade() {
+        upgrading = true;
+        AutoLaunchToggle.IsEnabled = AutoExitToggle.IsEnabled = AutoLaunchDetect.IsEnabled = false;
+        CheckAppUpdate.IsEnabled = false;
+        Button("OpenRelease").IsEnabled = false;
+        UpdateMessage("正在核对发布版本…");
+    }
+    internal void WaitForDataSync() { if (upgrading) UpdateMessage("等待数据同步完成…"); }
+    internal void ShowUpgradeProgress(int percent) {
+        if (!upgrading) return;
+        UpdateMessage(percent >= 100 ? "已校验，正在更新…" :
+            percent <= 0 ? "正在下载新版…" : "正在下载 " + percent + "%");
+    }
+    internal void EndUpgrade(string message, bool installed = false) {
+        if (upgrading) AutoLaunchToggle.IsEnabled = AutoExitToggle.IsEnabled = AutoLaunchDetect.IsEnabled = true;
+        upgrading = false;
+        CheckAppUpdate.IsEnabled = true;
+        Button("OpenRelease").IsEnabled = true;
+        if (installed) offeredUpgrade = null;
+        DisplayUpgrade();
+        UpdateMessage(message ?? "");
+    }
+    bool showChecks=true;
+    readonly bool[] attention=new bool[5];
+    void HomeActionInit() {
+        Button("MoreChecks").Click+=delegate { showChecks=!showChecks; RefreshChecks(); };
+        foreach(Grid item in ((System.Windows.Controls.Primitives.UniformGrid)Element("PhaseBar")).Children) {
+            var tip=(ToolTip)item.ToolTip;
+            tip.PlacementTarget=item;
+            tip.Placement=System.Windows.Controls.Primitives.PlacementMode.Top;
+            item.GotKeyboardFocus+=delegate { tip.IsOpen=true; };
+            item.LostKeyboardFocus+=delegate { tip.IsOpen=false; };
+            item.IsVisibleChanged+=delegate { if(!item.IsVisible)tip.IsOpen=false; };
+            item.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
+                if(e.Key==Key.Escape && tip.IsOpen) { tip.IsOpen=false; e.Handled=true; }
+            };
+        }
+        Element("StatusView").IsVisibleChanged+=delegate { RefreshArtwork(); };
+        Element("StatusView").Unloaded+=delegate { showingArt=0; artGeneration++; ((Image)Element("HeroArt")).Source=null; };
+        Element("StatusView").Loaded+=delegate { RefreshArtwork(); };
+    }
+    void RefreshChecks() {
+        int ready=checks.Count(x=>x);
+        Text("ReadyCount").Text=ready==checks.Length?"全部就绪":ready+" / "+checks.Length+" 已就绪";
+        Button("MoreChecks").Content=showChecks?"收起详情":"查看详情";
+        Button("MoreChecks").Visibility=attention.All(x=>x)?Visibility.Hidden:Visibility.Visible;
+        for(int i=0;i<checkNames.Length;i++) {
+            string key=checkNames[i];
+            bool detail=showChecks || attention[i];
+            VisibleIf(key+"OK",checks[i]);
+            VisibleIf(key+"Dot",!checks[i]);
+            VisibleIf(key+"Note",detail);
+            VisibleIf(key+"Value",!detail);
+            Text(key+"Note").View.Foreground=Brush(attention[i]?"#E2BF78":"#B9B5A9");
+        }
+    }
+    int artId,showingArt,artGeneration;
+    string heroName;
+    internal void HeroSummary(string hero,int id) {
+        if(lastPhase<2 || lastMode!="KIWI" || lastAwaiting || String.IsNullOrWhiteSpace(hero)) { hero=null; id=0; }
+        if(heroName==hero && artId==id)return;
+        heroName=hero;
+        SetHero(hero);
+        if(!String.IsNullOrWhiteSpace(hero))Text("ConfirmedHero").Text="当前英雄　"+hero;
+        artId=String.IsNullOrWhiteSpace(hero)?0:id;
+        RefreshArtwork();
+    }
+    // 0 = hidden, -1 = idle bridge, positive = confirmed hero.
+    static ImageSource BridgeArtwork() {
+        try {
+            using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Rune.home.abyss.png")) {
+                if(stream==null)return null;
+                var image=new BitmapImage();
+                image.BeginInit(); image.CacheOption=BitmapCacheOption.OnLoad; image.DecodePixelWidth=960;
+                image.StreamSource=stream; image.EndInit(); image.Freeze();
+                return image;
+            }
+        } catch(Exception) { return null; }
+    }
+    static ImageSource LoadArtwork(int id,out bool portrait) {
+        ImageSource source=null;
+        if(id>0) {
+            string path=Path.Combine(Program.Bundle,"dist","assets","splash",id.ToString(System.Globalization.CultureInfo.InvariantCulture)+".jpg");
+            source=RuneUI.Picture(path,768);
+        }
+        portrait=source!=null;
+        return FrameArtwork(source??BridgeArtwork(),portrait);
+    }
+    // Reuse the decoded frame. A small, smoothly enlarged copy supplies the soft
+    // edges; the original stays sharp at the subject. No live full-pane blur.
+    static ImageSource FrameArtwork(ImageSource source,bool portrait) {
+        var bitmap=source as BitmapSource;
+        if(bitmap==null || bitmap.PixelWidth<64 || bitmap.PixelHeight<32)return source;
+        var frame=new Rect(0,0,bitmap.Width,bitmap.Height);
+        var center=portrait ? new Point(.50,.32) : new Point(.73,.30);
+        var focus=new RadialGradientBrush {
+            Center=center,GradientOrigin=center,RadiusX=portrait ? .39 : .255,RadiusY=.255
+        };
+        focus.GradientStops.Add(new GradientStop(Colors.White,.34));
+        focus.GradientStops.Add(new GradientStop(Color.FromArgb(210,255,255,255),.54));
+        focus.GradientStops.Add(new GradientStop(Color.FromArgb(35,255,255,255),.81));
+        focus.GradientStops.Add(new GradientStop(Colors.Transparent,1));
+        double scale=Math.Min(1,44.0/bitmap.PixelWidth);
+        var soft=new TransformedBitmap(bitmap,new ScaleTransform(scale,scale));
+        var layers=new DrawingGroup();
+        using(var dc=layers.Open()) {
+            dc.DrawImage(soft,frame);
+            dc.PushOpacityMask(focus);
+            dc.DrawImage(bitmap,frame);
+            dc.Pop();
+        }
+        var result=new DrawingImage(layers);
+        result.Freeze();
+        return result;
+    }
+    void DisplayArtwork(ImageSource source,bool portrait) {
+        var target=(Image)Element("HeroArt");
+        Grid.SetColumn(target,portrait?1:0);
+        Grid.SetColumnSpan(target,portrait?1:2);
+        target.Margin=portrait?new Thickness(0,0,-56,-108):new Thickness(0,0,0,-122);
+        // Fade only the portrait's exposed left edge. The landscape uses the full pane.
+        target.OpacityMask=portrait?new LinearGradientBrush(Colors.Transparent,Colors.White,
+            new Point(0,0),new Point(.34,0)):null;
+        target.Source=source;
+    }
+    void RefreshArtwork() {
+        int id=Element("StatusView").IsVisible?(artId>0?artId:-1):0;
+        if(showingArt==id)return;
+        showingArt=id;
+        int generation=++artGeneration;
+        var target=(Image)Element("HeroArt");
+        target.Source=null;
+        if(id==0)return;
+        var dispatcher=target.Dispatcher;
+        bool portrait=false;
+        System.Threading.Tasks.Task.Run(()=>LoadArtwork(id,out portrait)).ContinueWith(task=>{
+            if(task.Status!=System.Threading.Tasks.TaskStatus.RanToCompletion || task.Result==null || dispatcher.HasShutdownStarted)return;
+            dispatcher.BeginInvoke(new Action(delegate {
+                if(artGeneration==generation && Element("StatusView").IsVisible)DisplayArtwork(task.Result,portrait);
+            }));
+        });
+    }
+    internal Button HomeAction(string key) { return Button(key+"Fix"); }
+    readonly bool[] checks=new bool[5];
+    static readonly string[] checkNames={"WindowMode","Launch","Ocr","Data","Admin"};
+    void CheckRow(int index,bool ok,string value,string note,string action=null,bool neutral=false) {
+        string key=checkNames[index];
+        checks[index]=ok;
+        neutral=neutral || value=="检测中";
+        var tone=Brush(ok?"#0AC8B9":neutral?"#A09B8C":"#C89B3C");
+        ((Ellipse)View.FindName(key+"Dot")).Fill=tone;
+        var label=Text(key+"Value").View;
+        label.Text=ok && index!=4?new[]{"已开启","已联动","已就绪","已载入"}[index]:value;
+        label.Foreground=Brush(ok || neutral?"#A09B8C":"#C8AA6E");
+        Element(key+"Indicator").ToolTip=note;
+        attention[index]=!ok && (!String.IsNullOrEmpty(action) || value!="检测中" && !neutral || index==4 && value=="普通权限");
+        Text(key+"Note").Text=note;
+        var button=HomeAction(key);
+        button.Content=action;
+        button.Visibility=String.IsNullOrEmpty(action)?Visibility.Collapsed:Visibility.Visible;
+        System.Windows.Automation.AutomationProperties.SetName(button,
+            new[]{"无边框模式","启动联动","中文识别","胜率数据","管理员权限"}[index]+" "+action);
+        RefreshChecks();
+    }
+    int lastPhase=-2;
+    string lastMode, lastLobbyPhase, lastLobbyMode;
+    int? lastPartySize;
+    bool lastOCR,lastAwaiting;
+    internal void Phase(int index,string mode=null,bool ocrReady=true,bool awaiting=false,
+            string lobbyPhase=null,int? partySize=null,string lobbyMode=null) {
+        if(index!=1) { lobbyPhase=null; partySize=null; lobbyMode=null; }
+        if(lastPhase==index && lastMode==mode && lastOCR==ocrReady && lastAwaiting==awaiting
+            && lastLobbyPhase==lobbyPhase && lastPartySize==partySize && lastLobbyMode==lobbyMode)return;
+        lastLobbyPhase=lobbyPhase; lastPartySize=partySize; lastLobbyMode=lobbyMode;
+        lastPhase=index; lastMode=mode; lastOCR=ocrReady; lastAwaiting=awaiting;
+        bool queue=lobbyPhase=="Matchmaking" || lobbyPhase=="ReadyCheck";
+        // Matchmaking only changes the desktop timeline. In-game detection keeps its own phase IDs.
+        int selected=index>=2?index+1:queue?2:index;
+        for(int i=0;i<6;i++) {
+            bool current=i==selected;
+            var box=(Border)View.FindName("Phase"+i);
+            box.Height=current?2:1;
+            box.Background=Brush(current?"#C8AA6E":"#1AA09B8C");
+            var name=Text("PhaseLabel"+i).View;
+            name.Foreground=Brush(current?"#F0E6D2":"#A09B8C");
+            name.FontWeight=current?FontWeights.SemiBold:FontWeights.Normal;
+            System.Windows.Automation.AutomationProperties.SetName((Grid)box.Parent,
+                (current?"当前阶段，":"")+name.Text);
+        }
+        bool known=index>=2 && !awaiting && !String.IsNullOrWhiteSpace(mode);
+        bool supported=known && mode=="KIWI";
+        bool other=known && !supported;
+        if(!supported)HeroSummary(null,0);
+        if(index<0)return;
+        Text("Headline").Text=index==0?"等待联盟启动":index==1?"联盟客户端已启动":supported?"海克斯大乱斗":
+            other?"当前模式不支持":index==2?"正在读取选人信息":"正在读取对局信息";
+        Title.Text=index==0?"待机中":index==1?"等待对局":other?"未启用":!supported?"识别中":ocrReady?"生效中":"部分可用";
+        signal1.Fill=Brush(supported && ocrReady?"#0AC8B9":other || index==0?"#A09B8C":index==1?"#F0BE52":"#C89B3C");
+        Description.Text=index==0?"打开客户端后，助手会自动识别游戏阶段。":index==1?"进入海克斯大乱斗后自动显示推荐。":
+            other?"只在海克斯大乱斗中显示推荐。":!supported?"识别为海克斯大乱斗后，助手会自动显示推荐。":
+            !ocrReady?"中文识别未就绪，选卡识别受限。":"";
+        if(index==1 && (queue || lobbyPhase=="Lobby")) {
+            bool confirm=lobbyPhase=="ReadyCheck";
+            string party=partySize>1 && partySize<=5 ? partySize+" 人组队" : partySize==1?"单人":partySize>5 && partySize<=10?partySize+" 人房间":"";
+            string info=String.IsNullOrWhiteSpace(lobbyMode)?party:lobbyMode+(party.Length==0?"":"  ·  "+party);
+            if(queue) {
+                Title.Text=confirm?"等待确认":"匹配中";
+                Text("Headline").Text=confirm?"已找到对局":"正在寻找对局";
+                Description.Text=info.Length>0?info:confirm?"请在联盟客户端确认对局。":"进入选人后，助手会自动识别模式。";
+            } else {
+                // The phase itself confirms the room. Metadata may arrive on a later tick.
+                Text("Headline").Text=partySize>1 && partySize<=5?"正在组队":"已进入房间";
+                Description.Text=info.Length>0?info:"等待开始匹配。";
+            }
+        }
+        Description.View.Visibility=String.IsNullOrEmpty(Description.Text)?Visibility.Collapsed:Visibility.Visible;
+    }
     internal void Status(string state, bool ocrReady=false) {
-        Button("StatusFix").Visibility=new[]{"missing","denied","download","error","failed","policy","restart","runtime-error","cancelled"}.Contains(state)?Visibility.Visible:Visibility.Collapsed;
-        Primary.Visible = state=="paused" || Button("StatusFix").Visibility==Visibility.Visible;
-        Primary.View.IsDefault = CurrentPage=="status" && Primary.Visible;
-        Description.View.Visibility=Button("StatusFix").Visibility==Visibility.Visible || state=="installing" ? Visibility.Visible : Visibility.Collapsed;
-        signal1.Fill=Brush(state=="ready"?"#0AC8B9":state=="paused"?"#A09B8C":"#C8AA6E");
+        if(state!="ready") {
+            Phase(-1);
+            HeroSummary(null,0);
+            Description.View.Visibility=Visibility.Visible;
+            Text("Headline").Text=state=="paused"?"推荐已暂停":state=="runtime-error"?"推荐服务未启动":
+                state=="installing"?"正在安装中文识别":state=="stopping"?"正在停止识别":state=="starting"?"正在启动助手":
+                state=="checking"?"正在检测环境":state=="recovering"?"正在恢复推荐":state=="error"?"启动检查未完成":"中文识别未就绪";
+        }
+        Title.Text=state=="paused"?"已暂停":state=="starting"?"启动中":state=="recovering"?"恢复中":
+            state=="checking"?"检测中":state=="installing"?"安装中":state=="stopping"?"停止中":
+            state=="ready"?"待机中":state=="runtime-error"?"服务异常":"待处理";
+        Primary.Visible=state=="runtime-error" || state=="error";
+        Primary.View.IsDefault=CurrentPage=="status" && Primary.Visible;
+        signal1.Fill=Brush(state=="ready" || state=="paused"?"#A09B8C":"#C8AA6E");
         Pause.IsChecked=state=="paused";
 
         // A supervisor failure does not invalidate a successful Windows OCR probe.
@@ -225,26 +491,65 @@ internal sealed partial class LeagueSkin {
             case "error": case "probe-error": case "ocr-error": status="检测失败"; break;
             default: status="尚未确认"; break;
         }
-        ((Ellipse)View.FindName("OcrDot")).Fill=signal2.Fill;
-        ocrValue.Text=status;
+        if(state=="ready")lastPhase=-2;
         ocrState.Text="中文识别"+status;
         bool needsInstall=state=="missing"||state=="cancelled"||state=="denied"||state=="download"||state=="failed";
+        bool installBusy=state=="installing" || state=="checking";
+        CheckRow(2,ocrReady,installBusy?(state=="installing"?"安装中":"检测中"):status,
+            ocrReady?"使用本机 Windows 简体中文组件":state=="policy"?"请在 Windows 语言设置中检查安装限制。":
+            state=="restart"?"请先重启 Windows，再重新检测。":needsInstall?"安装 Windows 简体中文识别组件后即可识别选卡。":
+            installBusy?"正在检查 Windows 中文识别组件。":"暂时无法确认中文识别组件。",
+            ocrReady || !OcrAction.IsEnabled || state=="error"?null:state=="policy"?"语言设置":needsInstall?"安装组件":"重新检测");
         OcrAction.Content=ocrReady?"":state=="installing"?"正在安装…":state=="checking"?"正在检测…":needsInstall?"安装 Windows 中文识别":"重新检测";
         OcrAction.BorderBrush=Brush(needsInstall?"#0AC8B9":"#C8AA6E");
         OcrAction.Background=Brush(needsInstall?"#0A1E29":"#1E2328");
     }
-    internal void CanPause(bool enabled) { Pause.IsEnabled=enabled; }
-    internal void WindowModeStatus(int? mode) {
-        string value = mode==2 ? "已开启" : mode==0 ? "未开启 · 全屏" : mode==1 ? "未开启 · 窗口" : "暂时无法确认";
-        var label=Text("WindowModeValue");
-        if (label.Text==value) return;
-        label.Text=value;
-        ((Ellipse)View.FindName("WindowModeDot")).Fill=Brush(mode==2 ? "#0AC8B9" : mode==0 || mode==1 ? "#C8AA6E" : "#A09B8C");
-        Text("WindowModeAdvice").Text=mode==0 || mode==1
-            ? "请切换到无边框模式，以便正常显示局内提示"
-            : "暂未读到游戏设置，请在对局中确认是否已开启无边框模式";
-        VisibleIf("WindowModeHint", mode!=2);
+    int displayedAdmin = -1;
+    bool lastRetry;
+    internal void AdminStatus(PlaybookReader.Access access,bool retry=false) {
+        if (displayedAdmin==(int)access && retry==lastRetry) return;
+        lastRetry=retry;
+        displayedAdmin=(int)access;
+        string title, detail;
+        bool ok=access==PlaybookReader.Access.Desktop;
+        switch (access) {
+            case PlaybookReader.Access.Desktop:
+                title="已开启"; detail="海斗小抄正在以管理员身份运行。"; break;
+            case PlaybookReader.Access.Reader:
+                title="仅按键检测"; detail="仅按键检测已授权。主程序仍可能读不到客户端信息。"; break;
+            case PlaybookReader.Access.Pending:
+                title="等待授权"; detail="正在申请管理员权限，用于检测游戏中的波浪键（~）。"; break;
+            case PlaybookReader.Access.Cancelled:
+                title="普通权限"; detail="已取消授权。选人信息可能受限，可点圆标打开玩法盘。"; break;
+            case PlaybookReader.Access.ConsentFailed:
+                title="普通权限"; detail="助手未获得管理员权限。可单独授权按键检测。"; break;
+            case PlaybookReader.Access.Failed:
+                title="普通权限"; detail="按键检测程序未能启动或已退出。可点右侧圆标打开玩法盘。"; break;
+            case PlaybookReader.Access.Standard:
+                title="普通权限"; detail="助手以普通权限运行。选人信息和波浪键可能受限。"; break;
+            default:
+                title="检测中"; detail="正在检查助手的运行权限。"; break;
+        }
+        CheckRow(4,ok,title,detail,retry?"授权按键检测":null,access==PlaybookReader.Access.Standard);
+        var panel=Element("AdminIndicator");
+        System.Windows.Automation.AutomationProperties.SetName(panel,"管理员权限"+title+"。"+detail);
     }
+    internal void CanPause(bool enabled) { Pause.IsEnabled=enabled; }
+    internal void WindowRechecked() {
+        if(displayedMode!=2)Text("WindowModeNote").Text="刚刚已复查 · "+(displayedMode==null?
+            "尚未读到游戏设置，进入对局后会自动复查。":"按 Esc → 视频 → 窗口模式 → 无边框 → 确认");
+    }
+    internal void WindowModeStatus(int? mode) {
+        if(modeChecked && displayedMode==mode)return;
+        displayedMode=mode; modeChecked=true;
+        CheckRow(0,mode==2,mode==0?"全屏模式":mode==1?"窗口模式":"未读到设置",
+            mode==2?"局内面板可叠加显示":mode==null?"暂未读到游戏设置，进入对局后会自动复查。":
+            "对局内按 Esc → 视频 → 窗口模式 → 无边框 → 确认",
+            mode==2?null:"重新检测",mode==null);
+    }
+    int? displayedMode;
+    bool modeChecked;
+    internal bool RequestLinkEnable {get; private set;}
     internal void AutoLaunchStatus(bool enabled, string detail, bool error=false, string binding=null) {
         AutoLaunchToggle.IsChecked=enabled;
         autoLaunchDetail.Text=String.IsNullOrWhiteSpace(detail)
@@ -255,10 +560,14 @@ internal sealed partial class LeagueSkin {
         autoLaunchBinding.Text=binding ?? (enabled?"已登记":"已关闭");
         bool checking=binding=="正在核验";
         bool confirmed=enabled && !error && !checking && !String.IsNullOrWhiteSpace(binding) && !String.IsNullOrWhiteSpace(detail);
-        var summary=Text("LaunchValue");
-        summary.Text=checking?"检测中":error?"待检查":!enabled?"已关闭":confirmed?"已开启":String.IsNullOrWhiteSpace(detail)?"待识别客户端":"待确认";
-        summary.View.ToolTip=autoLaunchBinding.Text;
-        ((Ellipse)View.FindName("LaunchDot")).Fill=Brush(confirmed?"#0AC8B9":!checking && !error && !enabled?"#A09B8C":"#C8AA6E");
+        bool missing=String.IsNullOrWhiteSpace(detail);
+        RequestLinkEnable=!checking && ((!enabled && !error) || (error && enabled && !missing));
+        CheckRow(1,confirmed,checking?"检测中":error?"待修复":!enabled?"已关闭":missing?"未找到客户端":"需重新检测",
+            checking?"正在核对客户端和启动项。":confirmed?"随联盟客户端启动":
+            !enabled && !error?"已关闭随联盟启动，仍可手动打开助手。":missing?"请打开联盟客户端，再重新检测。":
+            "联动尚未核实，请重新检测启动项。",
+            checking || confirmed?null:!enabled && !error?"开启联动":error && enabled && !missing?"恢复联动":"重新检测",!enabled && !error);
+        Text("LaunchValue").View.ToolTip=autoLaunchBinding.Text;
         autoLaunchBinding.Foreground=Brush(error?"#E4AE9B":enabled?"#77D3C6":"#B8B0A0");
     }
     internal void AutoExitStatus(bool enabled) {
@@ -273,24 +582,50 @@ internal sealed partial class LeagueSkin {
         RecommendationSound.IsChecked=settings.recommendationSound;
         PopulatePreferences(settings,error);
     }
-    internal void DataStatus(string version,string value,string detail,string cutoff=null) {
+    internal void DataStatus(string version,string value,string detail,string cutoff=null,string batch=null) {
         var label=(TextBlock)View.FindName("DataVersion");
-        var data=(TextBlock)View.FindName("DataValue");
-        label.Text=String.IsNullOrWhiteSpace(version) ? "数据版本待确认"
-            : version + (String.IsNullOrEmpty(cutoff) || cutoff=="待确认"
-                ? "（时间待确认）" : "（时间截止到 " + cutoff + "）");
+        label.Text=String.IsNullOrWhiteSpace(version) ? "未读到数据版本"
+            : version + (String.IsNullOrEmpty(batch)?"":"  ·  "+batch) + "\n"
+                + (String.IsNullOrEmpty(cutoff) || cutoff=="待确认"
+                   ? "统计截止时间未知" : "统计截至 "+cutoff);
         label.ToolTip=String.IsNullOrEmpty(detail)?"在「启动与诊断」中查看数据更新":detail;
-        Text("DataPatch").Text=String.IsNullOrWhiteSpace(version)?"数据版本待确认":version;
-        data.Text=String.IsNullOrWhiteSpace(value)?"待确认":value;
-        data.ToolTip="在「启动与诊断」中查看数据更新";
-        ((Ellipse)View.FindName("DataDot")).Fill=Brush(value=="已载入"?"#0AC8B9":"#C8AA6E");
+        Text("DataPatch").Text=String.IsNullOrWhiteSpace(version)?"未读到数据版本":version;
+        bool loaded=value=="已载入";
+        dataAvailable=loaded;
+        Text("ActiveDataState").Text=loaded?"本地数据可用":"数据不可用";
+        CanRetryData=!loaded;
+        dataHint=loaded?version+" · "+detail:!String.IsNullOrWhiteSpace(detail)?detail:"尚未确认胜率数据。";
+        CheckRow(3,loaded,String.IsNullOrWhiteSpace(value)||value=="待确认"?"未读到版本":value,dataHint,loaded?"更新记录":"重新检查");
+        if(loaded)Text("DataValue").Text=version;
+    }
+    internal bool CanRetryData {get; private set;}
+    bool dataAvailable;
+    string dataHint;
+    internal void DataNotice(string message,bool waiting=false) {
+        checks[3]=false;
+        ((Ellipse)View.FindName("DataDot")).Fill=Brush(waiting?"#A09B8C":"#C89B3C");
+        Text("DataNote").Text=message??dataHint;
+        Element("DataIndicator").ToolTip=message??dataHint;
+        attention[3]=true;
+        RefreshChecks();
+        HomeAction("Data").IsEnabled=!waiting;
+    }
+    internal void DataResult(bool failed,bool pending,bool deferred) {
+        if(!dataAvailable)return;
+        if(failed) {
+            DataNotice("上次同步失败，仍可使用本地数据。");
+            CanRetryData=true;
+            var action=HomeAction("Data");
+            action.Content="重新检查";
+            System.Windows.Automation.AutomationProperties.SetName(action,"胜率数据 重新检查");
+        } else if(pending || deferred) DataNotice(pending?"已下载新数据，空闲后自动启用。":"对局结束后自动检查，本地数据可用。");
     }
     internal void DataOverview(string batch,string snapshot,string lastCheck,string result,string schedule,string warning) {
         Text("DataBatch").Text=batch;
         Text("DataSnapshot").Text=snapshot;
         Text("DataChecked").Text=lastCheck;
         Text("DataCheckResult").Text=result;
-        Text("DataSchedule").Text=schedule;
+        Text("DataSchedule").Text=schedule=="每小时"?"每小时检查":schedule=="每 15 分钟"?"每 15 分钟检查":schedule;
         Text("DataWarning").Text=warning;
         VisibleIf("DataWarning",!String.IsNullOrWhiteSpace(warning));
         ((StackPanel)View.FindName("DataDetails")).Children.Clear();
@@ -298,16 +633,24 @@ internal sealed partial class LeagueSkin {
         RefreshSyncHistory();
     }
     [DataContract] sealed class SyncRecord {
-        [DataMember] public string at, state, patch, reason;
+        [DataMember] public string at, state, patch, reason, change;
         [DataMember] public int? seq;
     }
     [DataContract] sealed class SyncHistory {
         [DataMember] public SyncRecord[] rows;
     }
+    internal static string PackageResult(string change) {
+        switch (change) {
+            case "snapshot": return "已切换统计批次";
+            case "revision": return "同批次统计文件有变";
+            case "metadata": return "数据包变更，样本未变";
+            default: return "已切换数据包";
+        }
+    }
     static string SyncResult(SyncRecord row) {
         switch (row.state) {
-            case "current": return "无数据更新";
-            case "updated": return "已更新";
+            case "current": return "数据包无变化";
+            case "updated": return PackageResult(row.change);
             case "pending-idle": return "已下载，空闲时启用";
             case "deferred-game": return "对局中，延后检查";
             case "error":
@@ -337,13 +680,14 @@ internal sealed partial class LeagueSkin {
         if(records==null || records.Length==0) {
             try {
                 var last=Program.ReadJson<DataUpdateStatus>(Path.Combine(folder,"status.json"));
-                records=new[]{new SyncRecord { at=last.checkedAt,state=last.state,
+                records=new[]{new SyncRecord { at=last.checkedAt,state=last.state,change=last.change,
                     patch=last.installed==null?null:last.installed.patch,
-                    seq=last.sourceSeq ?? (last.installed==null?null:last.installed.sourceSeq) }};
+                    seq=last.state=="pending-idle"?last.sourceSeq:(last.installed==null?null:last.installed.sourceSeq) }};
             } catch(Exception) { records=new SyncRecord[0]; }
         }
         var style=(Style)rows.FindResource("SettingsCopy");
         var culture=System.Globalization.CultureInfo.InvariantCulture;
+        VisibleIf("LastDataCheck",true);
         foreach(var row in records.Take(100)) {
             DateTimeOffset stamp;
             if(row==null || !DateTimeOffset.TryParse(row.at,culture,System.Globalization.DateTimeStyles.None,out stamp))continue;
@@ -353,6 +697,10 @@ internal sealed partial class LeagueSkin {
             string patch=System.Text.RegularExpressions.Regex.IsMatch(row.patch??"",@"^[0-9]{1,4}\.[0-9]{1,4}$")?row.patch:"—";
             string[] values={stamp.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss",culture),
                 SyncResult(row),patch,row.seq>0?"第 "+row.seq+" 期":"—"};
+            // If the first history row already shows this exact result and time,
+            // keep just the row. Missing history and later errors stay visible.
+            if(rows.Children.Count==0 && values[0]==Text("DataChecked").Text &&
+               values[1]==Text("DataCheckResult").Text)VisibleIf("LastDataCheck",false);
             string color=row.state=="updated"?"#0AC8B9":row.state=="current"?"#F0E6D2":
                 row.state=="error"||row.state=="kept-previous"?"#E4AE9B":"#C8AA6E";
             for(int i=0;i<values.Length;i++) {

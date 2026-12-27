@@ -19,19 +19,42 @@ ROOT = Path(__file__).resolve().parent
 DESKTOP = ROOT / 'desktop'
 BUILD = ROOT / 'build'
 MARKER = b'RuneBundle-Zstd-v1'
+SEED_094 = '9853194e0d577d08ccf443d370fae521acf9eb84c29fab805204eaa655dda9d7'
 SEED_086 = '41322a54674a8db9cfb8e5bdee212fe8d104f03a66e0f73168b31d0281c74c97'
 RESOURCE_UPDATE = 'mvp/vision/resource_update.py'
 APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/main/assistant-latest.json'
-CS = ('RuneDesktop', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
+CS = ('RuneDesktop', 'DesktopAccess', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
       'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
       'StandaloneBundle', 'LeagueAutoStart', 'LeagueClientBinding', 'LeagueLinkSetup',
-      'StartupNotification', 'RunePicker', 'AssistantUpdate', 'RuneStar')
+      'StartupNotification', 'RunePicker', 'AssistantUpdate', 'RuneStar', 'Uninstall', 'UninstallPanel', 'DownloadCleanup')
 
 
 def sha(path):
     with path.open('rb') as src:
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
+
+def application_checksums(records):
+    """Keep the warm-launch trust anchor inside the launcher, not in its writable cache."""
+    lines = {}
+    for row in records:
+        name = row['path']
+        script = name.startswith('mvp/') and (name.endswith(('.py', '.js', '.ps1', '.manifest'))
+                                             or name == 'mvp/package.json')
+        runtime = name.startswith('runtime/') and name.lower().endswith(
+            ('.exe', '.dll', '.pyd', '.zip', '.py', '.pth', '._pth'))
+        if not (script or runtime):
+            continue
+        if (any(part in ('', '.', '..') for part in name.split('/'))
+                or any(c in name for c in '\\:\r\n\t\0') or name.casefold() in lines):
+            raise ValueError('Invalid application path in manifest: ' + name)
+        sha = row['sha256']
+        if len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha):
+            raise ValueError('Invalid application checksum: ' + name)
+        lines[name.casefold()] = sha + '  ' + name + '\n'
+    if 'mvp/vision/start.py' not in lines or 'mvp/vision/scan_gate.py' not in lines:
+        raise ValueError('Incomplete application checksum table')
+    return ''.join(lines[key] for key in sorted(lines)).encode('utf-8')
 
 def sources():
     mapping = {'runtime/python/rune_unpack.py': ROOT / 'tools/bundle_unpack.py'}
@@ -63,7 +86,10 @@ def check_paths(archive, replacements, seed_sha256):
                 raise ValueError('Missing source for ' + name)
     missing = set(replacements) - set(records)
     # 0.1.87 adds one Python module to the otherwise compatible 0.1.86 payload.
-    if missing and not (seed_sha256 == SEED_086 and missing == {RESOURCE_UPDATE}):
+    if missing and not (
+            (seed_sha256 == '360eba510965415e29a57690f7d5ae7cefec0d0fcb4779b5546557db12d047c0' and missing == set(['mvp/vision/event_journal.py'])) or
+            (seed_sha256 == SEED_086 and missing == {RESOURCE_UPDATE}) or
+            (seed_sha256 == SEED_094 and missing == {'mvp/vision/live_feed.py'})):
         raise ValueError('Use the matching release for these sources: ' + ', '.join(sorted(missing)))
     return manifest, missing
 
@@ -104,8 +130,9 @@ def rebuild_payload(image, work, seed_sha256):
             manifest['files'].append({'path': name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
             dst.writestr(name, data, zipfile.ZIP_ZSTANDARD, compresslevel=8)
         dst.writestr('manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2),
-                     zipfile.ZIP_ZSTANDARD, compresslevel=8)
+                     zipfile.ZIP_DEFLATED, compresslevel=9)
     print(f'Packaged {len(files)} source files with {len(manifest["files"])} total resources.')
+    (work / 'app.sha256').write_bytes(application_checksums(manifest['files']))
     (work / 'payload.id').write_text(sha(payload), encoding='ascii')
 
 
@@ -143,9 +170,10 @@ def compile_desktop(work, version):
                '/platform:x64', '/codepage:65001', '/optimize+',
                '/win32manifest:' + str(DESKTOP / 'DesktopApp.manifest'),
                '/win32icon:' + str(work / 'logo.ico'), '/out:' + str(target)]
-    for file, alias in ((endpoint, 'Rune.assistant.update'),
+    for file, alias in ((endpoint, 'Rune.assistant.update'), (work / 'app.sha256','Rune.app.sha256'),
                         (work / 'payload.zip', 'Rune.payload.zip'), (work / 'payload.id', 'Rune.payload.id'),
                         (helper, 'Rune.league.link'), (DESKTOP / 'RuneSkin.xaml', 'Rune.skin.xaml'),
+                        (DESKTOP / 'HowlingAbyss.png', 'Rune.home.abyss.png'),
                         (DESKTOP / 'RuneTray.xaml', 'Rune.tray.xaml')):
         command.append(f'/resource:{file},{alias}')
     command.extend('/reference:' + x for x in references)
@@ -160,7 +188,8 @@ def verify(work, target):
     parent = work / 'cache'
     raw = subprocess.check_output([str(pwsh), '-NoProfile', '-NonInteractive', '-File',
                                    str(ROOT / 'tests/verify_bundle.ps1'), '-Exe', str(target),
-                                   '-Parent', str(parent)], timeout=180)
+                                   '-Parent', str(parent), '-Recovery'], timeout=180)
+    (BUILD/'verified.json').write_bytes(raw)
     digest = (work / 'payload.id').read_text(encoding='ascii')
     cache = parent / ('r6-' + digest[:20])
     if json.loads(raw)['directory'] != cache.name or (cache / '.complete').read_text('utf8') != digest:
@@ -170,25 +199,24 @@ def verify(work, target):
             raise ValueError('Unpacked source does not match ' + name)
     print('Extracted source checks passed.', flush=True)
     env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
-    env.update(LOL_NODE=str(cache / 'runtime/node/node.exe'),
-               LOL_BUTTON_TEMPLATE=str(cache / 'resources/海克斯强化按钮.png'),
-               LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
+    env.update(LOL_NODE=str(cache/'runtime/node/node.exe'), LOL_BUTTON_TEMPLATE=str(cache/'resources/海克斯强化按钮.png'), LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
                LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
-    subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
-                    str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, timeout=240)
+    with (BUILD/'tests.log').open('wb') as out:
+        subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
+                    str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, stdout=out, stderr=subprocess.STDOUT, timeout=240)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from the matching tag')
+    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.1.94')
+    parser.add_argument('--version', default='0.2.26')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
         parser.error('Use 64-bit Python 3.14 on Windows.')
     if not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', opts.version):
-        parser.error('Version must be numeric, e.g. 0.1.94')
+        parser.error('Version must be numeric, e.g. 0.1.88')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', opts.sha256):
         parser.error('Expected SHA-256 is not valid')
     BUILD.mkdir(exist_ok=True)

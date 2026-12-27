@@ -33,10 +33,13 @@ _BARS = (5, 8, 12, 10, 15, 19, 14, 16, 10, 11, 7, 4)
 
 def tab_banner_area(w, h):
     """Top-aligned native HUD coordinates. Do not reuse the old two-wing y offset."""
-    if h < 600 or w < 800:
-        return None
     z = h / 1080
     width = min(round(_VISIBLE_W * z), w - 2*ceil(_RECAP_CLEARANCE*z))
+    # Compact landscape viewports may have more usable pixels than
+    # 800x600 after leaving room for the death recap. Preserve all older
+    # placements and require enough rows for the native divider probe.
+    if (w < 800 or h < 600) and (width < 514 or round(36*z) < 16):
+        return None
     if width <= 0:
         return None
     return 'score-top', (w - width) // 2, 0, width, round(_H * z), ()
@@ -101,30 +104,42 @@ def _background(paint):
     u = np.minimum(x, _W-x) / _W * 100
     edge = _feather((np.abs(x-_W/2)-_WING_W/2)/_FADE)
     veil = np.interp(u, [0, 6, 18, 30, 39, 46, 50], [0, .73, .90, .89, .77, .65, .59])
-    radius = np.hypot(x-760, y-184)
-    alpha = np.interp(radius, [0,55,100], [0,.06,1]) * veil
+    # Outside the title feather (55+142.5) and dial mask (100),
+    # the existing formulas leave exactly the original veil in every row.
+    center = slice(_p(760-200), _p(760+200))
+    radius = np.hypot(x[center]-760, y-184)
+    alpha = np.interp(radius, [0,55,100], [0,.06,1]) * veil[center]
     # Kill announcements share the route title's baseline. Feather the same
     # background under the label and arrows, stopping at the native dial rim.
-    across = np.interp(u, [33, 40], [0, 1])
+    across = np.interp(u[center], [33, 40], [0, 1])
     down = np.interp(y, [70, 85, 92, 117, 121, 140, 160], [.15, .82, .96, .96, .91, .35, 0])
     title = across * down * np.interp(radius, [61, 62, 64], [0, .05, 1])
     # 整行渐隐: feather just the extra title shading. The review mask uses
     # 2x canvas pixels; x and y here are in logical 1080p units.
-    row = .76 * _feather((np.abs(y-103)-11.5)/34) * _feather((np.abs(x-760)-55)/142.5)
+    row = .76 * _feather((np.abs(y-103)-11.5)/34) * _feather((np.abs(x[center]-760)-55)/142.5)
     alpha += (1 - alpha) * title * row
     # Preserve the existing announcement dimming behind the title. Restore the
     # continuous veil at the dial shoulders before cutting out the exact artwork.
-    alpha += (veil - alpha) * (1 - _feather((y-120)/16))
+    alpha += (veil[center] - alpha) * (1 - _feather((y-120)/16))
+    del radius, row, title
+    middle = alpha
+    alpha = np.broadcast_to(veil, (len(y), width)).copy()
+    alpha[:, center] = middle
+    del middle
     distance = np.abs(x-760)
     # Continue the fill between the stems down to the scoreboard's native gold
     # rule. Ease into that baseline outside the first stem on each side.
     foot = 222 + 13 * _feather((distance-170)/65)
-    alpha *= np.clip((foot-y)*2, 0, 1)
+    # The lower feather cannot touch rows above the minimum foot.
+    lower = np.searchsorted(y[:, 0], 221.5)
+    alpha[lower:] *= np.clip((foot-y[lower:])*2, 0, 1)
     _native_cutout(alpha, x, y)
     bg = np.empty((len(y), width, 4), dtype=np.uint8)
     for i in range(3):
         bg[:,:,i] = np.interp(y, [70,222], [shade[i],base[i]])
-    bg[:,:,3] = alpha * edge * 255
+    alpha *= edge
+    alpha *= 255
+    bg[:,:,3] = alpha
     result = Image.new('RGBA', (width, _p(_H)))
     result.paste(Image.fromarray(bg), (0, _p(70)))
     colors = np.empty((width,4), dtype=np.uint8)

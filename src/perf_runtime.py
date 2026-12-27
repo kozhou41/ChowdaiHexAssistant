@@ -1,7 +1,8 @@
 """Small-process defaults and bounded, local-only performance summaries.
 
 No screenshots, OCR text, player names or credentials are recorded. Counters are
-aggregated in memory and flushed at most every 15 seconds, not once per frame.
+aggregated in memory at 15-second intervals, with bounded early flushes on
+live-feed transitions.
 """
 import atexit
 from collections import deque
@@ -25,7 +26,7 @@ def remaining_commit_mib():
     api.GetPerformanceInfo.argtypes=[ctypes.POINTER(_Performance),wt.DWORD]
     info=_Performance();info.cb=ctypes.sizeof(info)
     if not api.GetPerformanceInfo(ctypes.byref(info),info.cb):return None
-    return (info.limit-info.commit)*info.pagesize/1024**2
+    return max(0,info.limit-info.commit)*info.pagesize/1024**2
 
 
 class CommitBudget:
@@ -33,14 +34,21 @@ class CommitBudget:
     def __init__(self,probe=remaining_commit_mib,clock=time.monotonic,pause=256,resume=384):
         self.probe,self.clock,self.pause,self.resume=probe,clock,pause,resume
         self.next=0.;self.paused=False
+        self.trim_idle=False
 
     def allow(self):
         now=self.clock()
         if now<self.next:return not self.paused
-        self.next=now+.5
-        remaining=self.probe()
+        try:
+            remaining=self.probe()
+        except (MemoryError, OSError):
+            remaining=None
         if remaining is not None:
             self.paused=remaining<(self.resume if self.paused else self.pause)
+            # Shed idle surfaces first. Preserve the existing hard stop and
+            # its hysteresis so that ordinary play never loses a feature.
+            self.trim_idle=remaining<(1024 if self.trim_idle else 768)
+        self.next=now+(.1 if self.trim_idle else .5)
         return not self.paused
 
 

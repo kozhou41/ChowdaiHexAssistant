@@ -129,7 +129,11 @@ internal sealed class RuneLibraryData {
     public Dictionary<int, RuneEntry> Items { get; private set; }
     public List<RuneBuild> Routes { get; private set; }
     readonly Dictionary<int, RuneEntry> historical;
-    readonly Dictionary<long, RunePair> pairs;
+    // The usual table is dense (one row per hero, one column per rune).
+    // Avoid the long-key hash collisions between nearby hero/rune IDs.
+    readonly Dictionary<int, int> columns;
+    readonly Dictionary<int, RunePair[]> heroRows;
+    readonly Dictionary<long, RunePair> sparse;
 
     sealed class Projection {
         public string Revision { get; set; }
@@ -195,25 +199,68 @@ internal sealed class RuneLibraryData {
         byte[] buffer = Convert.FromBase64String(data.PairBuffer);
         const int rowSize = 21;
         if (buffer.Length % rowSize != 0) throw new InvalidDataException("数据库胜率表不完整");
-        pairs = new Dictionary<long, RunePair>(buffer.Length / rowSize);
+        int countPairs = buffer.Length / rowSize;
+        // Never allocate a Cartesian product for a sparse or expanded catalog.
+        int width = Runes.Count;
+        if (width > 0 && (long)width * Heroes.Count <= 2L * countPairs) {
+            columns = new Dictionary<int, int>(width);
+            foreach (int id in Runes.Keys) columns.Add(id, columns.Count);
+            heroRows = new Dictionary<int, RunePair[]>(Heroes.Count);
+            foreach (int id in Heroes.Keys) heroRows.Add(id, new RunePair[width]);
+        } else {
+            sparse = new Dictionary<long, RunePair>(countPairs);
+        }
         using (var reader = new BinaryReader(new MemoryStream(buffer, false))) {
             for (int i = 0; i < buffer.Length; i += rowSize) {
-                long key = PairKey(reader.ReadInt32(), reader.ReadInt32());
-                pairs.Add(key, new RunePair { Games = reader.ReadInt32(), Wr = reader.ReadDouble(), Low = reader.ReadBoolean() });
+                int hero = reader.ReadInt32(), rune = reader.ReadInt32();
+                var pair = new RunePair { Games = reader.ReadInt32(), Wr = reader.ReadDouble(), Low = reader.ReadBoolean() };
+                RunePair[] row;
+                int slot;
+                if (heroRows != null && heroRows.TryGetValue(hero, out row) && columns.TryGetValue(rune, out slot)) {
+                    if (row[slot] != null) throw new InvalidDataException("数据库胜率记录重复");
+                    row[slot] = pair;
+                } else {
+                    // Historical or not-yet-indexed pairs are still queryable.
+                    if (sparse == null) sparse = new Dictionary<long, RunePair>();
+                    sparse.Add(PairKey(hero, rune), pair);
+                }
             }
         }
-        // Popularity is a fraction of each champion's games, not a raw count.
-        // This catalog is built once per snapshot away from the UI thread.
-        foreach (var rune in Runes.Values)
-            rune.PopularHeroes=Heroes.Values.Select(h=>new {hero=h,pair=Pair(h.Id,rune.Id)})
-                .Where(x=>x.pair!=null && !x.pair.Low && x.hero.Games>0)
-                .OrderByDescending(x=>(double)x.pair.Games/x.hero.Games).Take(5).Select(x=>x.hero).ToArray();
+        // Only five heroes are displayed. Insert in descending pick fraction
+        // and keep the original dictionary order on ties (as with stable OrderBy).
+        const int limit = 5;
+        double[] rates = new double[limit];
+        foreach (var rune in Runes.Values) {
+            var top = new RuneEntry[limit];
+            int count = 0;
+            foreach (var hero in Heroes.Values) {
+                if (hero.Games <= 0) continue;
+                var pair = Pair(hero.Id, rune.Id);
+                if (pair == null || pair.Low) continue;
+                double rate = (double)pair.Games / hero.Games;
+                if (count == limit && rate <= rates[limit - 1]) continue;
+                int at = Math.Min(count, limit - 1);
+                while (at > 0 && rate > rates[at - 1]) {
+                    top[at] = top[at - 1];
+                    rates[at] = rates[at - 1];
+                    --at;
+                }
+                top[at] = hero;
+                rates[at] = rate;
+                if (count < limit) ++count;
+            }
+            if (count < limit) Array.Resize(ref top, count);
+            rune.PopularHeroes = top;
+        }
     }
 
     public RunePair Pair(int heroId, int runeId) {
+        RunePair[] row;
+        int slot;
+        if (heroRows != null && heroRows.TryGetValue(heroId, out row) && columns.TryGetValue(runeId, out slot))
+            return row[slot];
         RunePair result;
-        pairs.TryGetValue(PairKey(heroId, runeId), out result);
-        return result;
+        return sparse != null && sparse.TryGetValue(PairKey(heroId, runeId), out result) ? result : null;
     }
 
     public RuneEntry Rune(int id) {
@@ -238,16 +285,44 @@ internal sealed class RuneLibraryData {
         return key.ToString();
     }
 
+    const int MaxLibraryChars = 8 * 1024 * 1024;
+    static Projection ReadProjection(string text) {
+        var parser = new JavaScriptSerializer { MaxJsonLength = MaxLibraryChars };
+        return parser.Deserialize<Projection>(text);
+    }
+
+    static Projection ReadEmbedded(string file) {
+        // desktop_index ends with a compact unescaped Base64 field. Keep
+        // that field out of the JSON parser and avoid a full UTF-16 copy.
+        // Other encodings and old layouts still use the standard parser.
+        const string marker = ",\"PairBuffer\":\"";
+        byte[] bytes = File.ReadAllBytes(file);
+        int last = bytes.Length - 2;
+        int comma = Array.LastIndexOf(bytes, (byte)',');
+        int start = comma + marker.Length;
+        if (bytes.Length <= MaxLibraryChars && comma > 0 && start <= last
+                && bytes[0] == '{' && bytes[last] == '"' && bytes[last+1] == '}'
+                && Encoding.UTF8.GetString(bytes, comma, marker.Length) == marker
+                && Array.IndexOf(bytes, (byte)'\\', start, last-start) < 0
+                && Array.IndexOf(bytes, (byte)'"', start, last-start) < 0) {
+            bytes[comma] = (byte)'}';
+            var data = ReadProjection(Encoding.UTF8.GetString(bytes, 0, comma + 1));
+            data.PairBuffer = Encoding.UTF8.GetString(bytes, start, last - start);
+            return data;
+        }
+        using (var reader = new StreamReader(new MemoryStream(bytes, false), Encoding.UTF8))
+            return ReadProjection(reader.ReadToEnd());
+    }
+
     // Run off the UI thread on first opening the library. No web view, remote
     // data request, personal file writes or long-running service is involved.
     public static RuneLibraryData Load(string bundle, string profile) {
-        var parser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
         string embedded = Path.Combine(bundle, @"mvp\data\library-desktop.json");
         string cache = Path.Combine(profile, "data-updates-v2");
         // If either pointer exists, let the same validator as the HUD resolve it.
         if (!File.Exists(Path.Combine(cache, "active.json")) && !File.Exists(Path.Combine(cache, "previous.json"))
                 && File.Exists(embedded)) {
-            return new RuneLibraryData(bundle, parser.Deserialize<Projection>(File.ReadAllText(embedded, Encoding.UTF8)));
+            return new RuneLibraryData(bundle, ReadEmbedded(embedded));
         }
         string runtime = Path.Combine(bundle, @"runtime\python\python.exe");
         string script = Path.Combine(bundle, @"mvp\vision\library_export.py");
@@ -267,7 +342,7 @@ internal sealed class RuneLibraryData {
             }
             if (child.ExitCode != 0)
                 throw new InvalidDataException("本地数据库读取失败", new InvalidDataException(error.Result));
-            return new RuneLibraryData(bundle, parser.Deserialize<Projection>(output.Result), cache);
+            return new RuneLibraryData(bundle, ReadProjection(output.Result), cache);
         }
     }
 }

@@ -32,6 +32,7 @@ internal sealed partial class LeagueSkin {
         NavLibrary.Click+=delegate{ ShowPage("library"); };
         ButtonForData.Click+=delegate{ ShowPage("data"); };
         Button("NavDiagnostics").Click+=delegate{ Navigate(NavAutoLaunch); };
+        Button("NavUninstall").Click+=delegate { ShowPage("uninstall"); };
         Button("StatusFix").Click+=delegate{ Navigate(OcrAction.IsEnabled?NavOcr:NavAutoLaunch); };
         Button("BackToChoice").Click+=delegate{ Navigate(NavChoiceLight); };
         PreviewToggle("ShowDraft","TeamExample","RoutesExample","LoadingExample");
@@ -97,6 +98,9 @@ internal sealed partial class LeagueSkin {
         VisibleIf("PerformanceView",page=="performance");
         VisibleIf("OcrView",page=="ocr");
         SelectTag(NavPerformance,page=="performance");
+        SelectTag(Button("NavUninstall"),page=="uninstall");
+        VisibleIf("UninstallView",page=="uninstall");
+        if (page=="uninstall") SetupUninstall();
         SelectTag(NavOcr,page=="ocr"); SelectTag(NavAutoLaunch,page=="autolaunch"); SelectTag(ButtonForData,page=="data");
         Primary.View.IsDefault=home && Primary.Visible;
         OcrAction.IsDefault=page=="ocr"&&OcrAction.IsEnabled;
@@ -108,7 +112,7 @@ internal sealed partial class LeagueSkin {
         }
         ordinaryContent.ScrollToTop();
         if(book){
-            if(library==null)library=new RuneLibrary((Grid)Element("LibraryView"));
+            EnsureLibrary();
             library.Open();
         }
     }

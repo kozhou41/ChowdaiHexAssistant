@@ -2,6 +2,20 @@
  TextElement.Foreground="#F0E6D2" TextElement.FontFamily="Microsoft YaHei" TextElement.FontSize="12" TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Auto" SnapsToDevicePixels="True" UseLayoutRounding="True">
  <Grid>
   <Grid.Resources>
+   <Style x:Key="RuneDesktopTip" TargetType="ToolTip">
+    <Setter Property="Background" Value="#06121E"/><Setter Property="BorderBrush" Value="#785A28"/>
+    <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="14,9"/>
+    <Setter Property="Foreground" Value="#F0E6D2"/><Setter Property="FontSize" Value="14"/>
+    <Setter Property="FontFamily" Value="Microsoft YaHei"/><Setter Property="HasDropShadow" Value="False"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/><Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="Template"><Setter.Value>
+     <ControlTemplate TargetType="ToolTip">
+      <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
+       <TextBlock Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" TextWrapping="Wrap" MaxWidth="392" LineHeight="22" LineStackingStrategy="BlockLineHeight"/>
+      </Border>
+     </ControlTemplate>
+    </Setter.Value></Setter>
+   </Style>
    <Style TargetType="TextBlock"><Setter Property="LineHeight" Value="16"/><Setter Property="LineStackingStrategy" Value="BlockLineHeight"/></Style>
    <Style TargetType="Button" x:Key="Action">
     <Setter Property="Foreground" Value="#F0E6D2"/><Setter Property="Background" Value="#1E2328"/><Setter Property="BorderBrush" Value="#C8AA6E"/><Setter Property="BorderThickness" Value="1"/>
@@ -103,7 +117,49 @@
    </Style>
   </Grid.Resources>
   <Grid.RowDefinitions><RowDefinition Height="46"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-  <Border Background="#010810" BorderBrush="#0FF0E6D2" BorderThickness="0,0,0,1" CornerRadius="12,12,0,0">
+  <!-- The same background continues behind the caption and phase labels.
+       Only the artwork is softened; the controls remain sharp and interactive. -->
+  <Grid x:Name="ArtLayer" Grid.RowSpan="2" Height="382" Margin="176,0,0,0"
+        VerticalAlignment="Top" ClipToBounds="True" IsHitTestVisible="False"
+        Visibility="{Binding Visibility,ElementName=StatusView}">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="24*"/><ColumnDefinition Width="76*"/></Grid.ColumnDefinitions>
+   <Image x:Name="HeroArt" Grid.ColumnSpan="2" Stretch="UniformToFill" Margin="0,0,0,-122" RenderOptions.BitmapScalingMode="HighQuality"/>
+   <Border Grid.ColumnSpan="2">
+    <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+     <GradientStop Offset="0" Color="#010A13"/><GradientStop Offset=".14" Color="#F2010A13"/>
+     <GradientStop Offset=".30" Color="#D5010A13"/><GradientStop Offset=".46" Color="#78010A13"/>
+     <GradientStop Offset=".66" Color="#05010A13"/><GradientStop Offset=".77" Color="#01010A13"/>
+     <GradientStop Offset=".86" Color="#38010A13"/><GradientStop Offset=".94" Color="#95010A13"/>
+     <GradientStop Offset="1" Color="#FC010A13"/>
+    </LinearGradientBrush></Border.Background>
+   </Border>
+   <Border Grid.ColumnSpan="2" Margin="0,0,0,-3">
+    <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+     <GradientStop Offset="0" Color="#92010A13"/><GradientStop Offset=".10" Color="#71010A13"/>
+     <GradientStop Offset=".23" Color="#0D010A13"/><GradientStop Offset=".39" Color="#00010A13"/>
+     <GradientStop Offset=".53" Color="#21010A13"/><GradientStop Offset=".65" Color="#7A010A13"/>
+     <GradientStop Offset=".77" Color="#B9010A13"/><GradientStop Offset=".89" Color="#EA010A13"/>
+     <GradientStop Offset=".99" Color="#010A13"/>
+    </LinearGradientBrush></Border.Background>
+   </Border>
+  </Grid>
+  <Border BorderThickness="0,0,0,1" CornerRadius="12,12,0,0">
+   <Border.Style>
+    <Style TargetType="Border">
+     <Setter Property="Background" Value="#010810"/><Setter Property="BorderBrush" Value="#0FF0E6D2"/>
+     <Style.Triggers>
+      <DataTrigger Binding="{Binding Visibility,ElementName=StatusView}" Value="Visible">
+       <Setter Property="Background"><Setter.Value>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+         <GradientStop Offset="0" Color="#85010810"/><GradientStop Offset=".66" Color="#3A010810"/>
+         <GradientStop Offset="1" Color="#14010810"/>
+        </LinearGradientBrush>
+       </Setter.Value></Setter>
+       <Setter Property="BorderBrush" Value="Transparent"/>
+      </DataTrigger>
+     </Style.Triggers>
+    </Style>
+   </Border.Style>
    <Grid x:Name="Caption" Background="Transparent" Margin="16,0,4,0">
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
      <Image x:Name="CaptionLogo" Width="24" Height="24" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -117,7 +173,17 @@
   </Border>
   <Grid Grid.Row="1">
    <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-   <Border BorderBrush="#1AF0E6D2" BorderThickness="0,0,1,0">
+   <Border BorderThickness="0,0,1,0">
+    <Border.Style>
+     <Style TargetType="Border">
+      <Setter Property="BorderBrush" Value="#1AF0E6D2"/>
+      <Style.Triggers>
+       <DataTrigger Binding="{Binding Visibility,ElementName=StatusView}" Value="Visible">
+        <Setter Property="BorderBrush" Value="#07F0E6D2"/>
+       </DataTrigger>
+      </Style.Triggers>
+     </Style>
+    </Border.Style>
     <Grid>
      <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
@@ -162,7 +228,7 @@ SOFTWARE.
        </StackPanel>
       </Button>
       <Border Height="1" Background="#1AF0E6D2" Margin="9,9,9,7"/>
-      <Button x:Name="CheckAppUpdate" Style="{StaticResource SidebarAction}" Content="检查程序更新" Tag="M 2,7 A 6,6 0 0 1 13.5,5.5 M 13.5,2 V 5.5 H 10 M 14,9 A 6,6 0 0 1 2.5,10.5 M 2.5,14 V 10.5 H 6" ToolTip="每次启动时自动检查程序版本。胜率等数据在空闲时单独同步，记录见「启动与诊断」里的「数据更新」。" AutomationProperties.Name="检查程序更新"/>
+      <Button x:Name="CheckAppUpdate" Style="{StaticResource SidebarAction}" Content="检查程序更新" Tag="M 2,7 A 6,6 0 0 1 13.5,5.5 M 13.5,2 V 5.5 H 10 M 14,9 A 6,6 0 0 1 2.5,10.5 M 2.5,14 V 10.5 H 6" ToolTip="每次启动时自动检查版本，发现新版后自动下载并重启助手。胜率数据单独同步。" AutomationProperties.Name="检查程序更新"/>
       <Button x:Name="OpenRelease" Style="{StaticResource SidebarAction}" Visibility="Collapsed" Tag="M 8,1 V 10 M 4,6 L 8,10 L 12,6 M 2,10 V 14 H 14 V 10" ToolTip="前往 GitHub 官方发布页下载新版"/>
       <TextBlock x:Name="AppUpdateResult" Foreground="#F0E6D2" TextWrapping="Wrap" LineHeight="19" Margin="9,0,9,6">
        <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers>
@@ -190,6 +256,7 @@ SOFTWARE.
        <Button x:Name="NavOcr" Content="中文识别" Style="{StaticResource Nav}"/>
        <Button x:Name="NavData" Content="数据更新" Style="{StaticResource Nav}"/>
        <Button x:Name="NavPerformance" Content="性能监测" Style="{StaticResource Nav}"/>
+       <Button x:Name="NavUninstall" Content="卸载" Style="{StaticResource Nav}"/>
       </StackPanel>
       <TextBlock x:Name="SettingFeedback" Foreground="#A09B8C" VerticalAlignment="Center" HorizontalAlignment="Right"/>
      </Grid>
@@ -197,7 +264,7 @@ SOFTWARE.
     <Grid x:Name="LibraryView" Grid.Row="1" Visibility="Collapsed" Margin="24,0">
      <Grid.Resources><Style TargetType="ScrollBar" BasedOn="{StaticResource PaneScrollBar}"/></Grid.Resources>
     </Grid>
-   <ScrollViewer Grid.Row="1" x:Name="ContentScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch" BorderThickness="0" Background="#010A13">
+   <ScrollViewer Grid.Row="1" x:Name="ContentScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch" BorderThickness="0" Background="Transparent">
     <ScrollViewer.Resources>
      <Style x:Key="LeaguePreferenceCheck" TargetType="CheckBox" BasedOn="{StaticResource Check}">
       <Setter Property="Tag" Value="leaguePreference"/>
@@ -255,60 +322,129 @@ SOFTWARE.
     <Grid MinHeight="{Binding ViewportHeight, ElementName=ContentScroll}">
      <Grid x:Name="MainContent" MaxWidth="764" MinHeight="260" Margin="28,20,28,36" VerticalAlignment="Center">
       <StackPanel x:Name="StatusView">
-       <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="22"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-        <Ellipse x:Name="Signal1" Width="10" Height="10" Fill="#0AC8B9" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,13,0,0">
-         <Ellipse.Effect><DropShadowEffect Color="#0AC8B9" BlurRadius="8" ShadowDepth="0" Opacity=".6"/></Ellipse.Effect>
-        </Ellipse>
-        <StackPanel Grid.Column="1">
-         <TextBlock x:Name="Title" Text="正在检测环境" Style="{StaticResource SettingsTitle}"/>
-         <TextBlock x:Name="Description" Visibility="Collapsed" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
+       <Grid x:Name="HeroRegion" Height="164">
+        <StackPanel x:Name="Summary" Width="354" VerticalAlignment="Center" HorizontalAlignment="Left">
+ <StackPanel Orientation="Horizontal">
+  <Ellipse x:Name="Signal1" Width="12" Height="12" Fill="#A09B8C" Margin="0,1,12,0">
+  <Ellipse.Effect><DropShadowEffect Color="{Binding Fill.Color,ElementName=Signal1}" ShadowDepth="0" BlurRadius="8" Opacity=".7"/></Ellipse.Effect>
+  </Ellipse>
+  <TextBlock x:Name="Title" Text="检测中" FontSize="20" LineHeight="30" Style="{StaticResource SettingsValue}" Foreground="#C8AA6E"/>
+ </StackPanel>
+ <TextBlock x:Name="Headline" Text="海斗小抄" FontWeight="Bold" FontSize="32" LineHeight="48" Style="{StaticResource SettingsTitle}" Margin="0,5,0,2"/>
+ <TextBlock x:Name="Description" Style="{StaticResource SettingsCopy}" FontSize="14" LineHeight="22" Foreground="#B6B3A9"/>
+ <TextBlock x:Name="ConfirmedHero" Style="{StaticResource SettingsCopy}" FontSize="14" LineHeight="22" Foreground="#B6B3A9" Visibility="Collapsed"/>
+ <Button x:Name="Primary" Style="{StaticResource Action}" HorizontalAlignment="Left" Visibility="Collapsed" Margin="0,6,0,0"/>
+ <Button x:Name="StatusFix" Style="{StaticResource Action}" Visibility="Collapsed"/>
+</StackPanel></Grid>
+       <UniformGrid x:Name="PhaseBar" Rows="1" Margin="-2,0,-2,0" Height="52" AutomationProperties.Name="联盟阶段">
+        <Grid Margin="2,0,2,0" Focusable="True" Background="Transparent" AutomationProperties.Name="未启动" ToolTipService.InitialShowDelay="280" ToolTipService.Placement="Top">
+         <Grid.ToolTip><ToolTip Style="{StaticResource RuneDesktopTip}" Content="未检测到联盟客户端或游戏进程。启动后将自动识别。"/></Grid.ToolTip>
+         <TextBlock x:Name="PhaseLabel0" Text="未启动" VerticalAlignment="Center" HorizontalAlignment="Center" Style="{StaticResource SettingsValue}" Foreground="#A09B8C" FontWeight="Normal"/>
+         <Border x:Name="Phase0" Margin="0,0,0,5" Height="1" VerticalAlignment="Bottom" Background="#1AA09B8C"/>
+        </Grid>
+        <Grid Margin="2,0,2,0" Focusable="True" Background="Transparent" AutomationProperties.Name="已启动" ToolTipService.InitialShowDelay="280" ToolTipService.Placement="Top">
+         <Grid.ToolTip><ToolTip Style="{StaticResource RuneDesktopTip}" Content="在大厅或房间时，此处亮起。组队人数和模式显示在标题下方。"/></Grid.ToolTip>
+         <TextBlock x:Name="PhaseLabel1" Text="已启动" VerticalAlignment="Center" HorizontalAlignment="Center" Style="{StaticResource SettingsValue}" Foreground="#A09B8C" FontWeight="Normal"/>
+         <Border x:Name="Phase1" Margin="0,0,0,5" Height="1" VerticalAlignment="Bottom" Background="#1AA09B8C"/>
+        </Grid>
+        <Grid Margin="2,0,2,0" Focusable="True" Background="Transparent" AutomationProperties.Name="匹配中" ToolTipService.InitialShowDelay="280" ToolTipService.Placement="Top">
+         <Grid.ToolTip><ToolTip Style="{StaticResource RuneDesktopTip}" Content="开始匹配后此处亮起，取消匹配后返回房间。"/></Grid.ToolTip>
+         <TextBlock x:Name="PhaseLabel2" Text="匹配中" VerticalAlignment="Center" HorizontalAlignment="Center" Style="{StaticResource SettingsValue}" Foreground="#A09B8C" FontWeight="Normal"/>
+         <Border x:Name="Phase2" Margin="0,0,0,5" Height="1" VerticalAlignment="Bottom" Background="#1AA09B8C"/>
+        </Grid>
+        <Grid Margin="2,0,2,0" Focusable="True" Background="Transparent" AutomationProperties.Name="选人中" ToolTipService.InitialShowDelay="280" ToolTipService.Placement="Top">
+         <Grid.ToolTip><ToolTip Style="{StaticResource RuneDesktopTip}" Content="收到选人信息后点亮。识别到海克斯大乱斗后显示推荐。"/></Grid.ToolTip>
+         <TextBlock x:Name="PhaseLabel3" Text="选人中" VerticalAlignment="Center" HorizontalAlignment="Center" Style="{StaticResource SettingsValue}" Foreground="#A09B8C" FontWeight="Normal"/>
+         <Border x:Name="Phase3" Margin="0,0,0,5" Height="1" VerticalAlignment="Bottom" Background="#1AA09B8C"/>
+        </Grid>
+        <Grid Margin="2,0,2,0" Focusable="True" Background="Transparent" AutomationProperties.Name="加载中" ToolTipService.InitialShowDelay="280" ToolTipService.Placement="Top">
+         <Grid.ToolTip><ToolTip Style="{StaticResource RuneDesktopTip}" Content="游戏正在启动或重连，助手会自动读取本局信息。"/></Grid.ToolTip>
+         <TextBlock x:Name="PhaseLabel4" Text="加载中" VerticalAlignment="Center" HorizontalAlignment="Center" Style="{StaticResource SettingsValue}" Foreground="#A09B8C" FontWeight="Normal"/>
+         <Border x:Name="Phase4" Margin="0,0,0,5" Height="1" VerticalAlignment="Bottom" Background="#1AA09B8C"/>
+        </Grid>
+        <Grid Margin="2,0,2,0" Focusable="True" Background="Transparent" AutomationProperties.Name="对局中" ToolTipService.InitialShowDelay="280" ToolTipService.Placement="Top">
+         <Grid.ToolTip><ToolTip Style="{StaticResource RuneDesktopTip}" Content="已进入对局。阵亡、选卡和打开商店都属于此阶段。"/></Grid.ToolTip>
+         <TextBlock x:Name="PhaseLabel5" Text="对局中" VerticalAlignment="Center" HorizontalAlignment="Center" Style="{StaticResource SettingsValue}" Foreground="#A09B8C" FontWeight="Normal"/>
+         <Border x:Name="Phase5" Margin="0,0,0,5" Height="1" VerticalAlignment="Bottom" Background="#1AA09B8C"/>
+        </Grid>
+       </UniformGrid>
+       <Grid Height="38" Margin="0,17,0,0">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+         <TextBlock Text="运行检查" FontSize="16" Style="{StaticResource SettingsValue}" VerticalAlignment="Center" Foreground="#F0E6D2"/>
+         <TextBlock x:Name="ReadyCount" Margin="13,0,0,0" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Foreground="#A09B8C" />
+         <Button x:Name="MoreChecks" Content="收起详情" FontSize="13" Margin="11,0,0,0" Padding="7,2" MinHeight="26" Style="{StaticResource Action}" Foreground="#C8AA6E" Background="Transparent" BorderThickness="0"/>
         </StackPanel>
+        <CheckBox x:Name="Pause" Style="{StaticResource Check}" HorizontalAlignment="Right" VerticalAlignment="Center" IsEnabled="False" AutomationProperties.Name="暂停识别与推荐" ToolTip="暂停后收起游戏面板，随时可以继续。">
+         <TextBlock Text="暂停识别与推荐" Style="{StaticResource SettingsCopy}" Foreground="#F0E6D2"/>
+        </CheckBox>
        </Grid>
-       <TextBlock x:Name="ConfirmedHero" Margin="22,10,0,0" Foreground="#E8D3A1" Style="{StaticResource SettingsValue}" Visibility="Collapsed"/>
-       <Grid Margin="22,36,0,0">
-        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
-        <StackPanel Grid.Column="0" Margin="0,0,12,0">
-         <TextBlock Text="无边框模式" Style="{StaticResource SettingsCopy}"/>
-         <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-          <Ellipse x:Name="WindowModeDot" Width="7" Height="7" Margin="0,1,9,0" Fill="#C8AA6E"/>
-          <TextBlock x:Name="WindowModeValue" Text="检测中" Style="{StaticResource SettingsValue}" TextWrapping="NoWrap" ToolTip="读取游戏保存的窗口模式，助手不会改动游戏设置。"/>
-         </StackPanel>
-        </StackPanel>
-        <StackPanel Grid.Column="1" Margin="0,0,12,0">
-         <TextBlock Text="启动联动" Style="{StaticResource SettingsCopy}"/>
-         <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-          <Ellipse x:Name="LaunchDot" Width="7" Height="7" Margin="0,1,9,0" Fill="#C8AA6E"/>
-          <TextBlock x:Name="LaunchValue" Text="检测中" Style="{StaticResource SettingsValue}" TextWrapping="NoWrap"/>
-         </StackPanel>
-        </StackPanel>
-        <StackPanel Grid.Column="2" Margin="0,0,12,0">
-         <TextBlock Text="中文识别" Style="{StaticResource SettingsCopy}"/>
-         <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-          <Ellipse x:Name="OcrDot" Width="7" Height="7" Margin="0,1,9,0" Fill="#C8AA6E"/>
-          <TextBlock x:Name="OcrValue" Text="检测中" Style="{StaticResource SettingsValue}" TextWrapping="NoWrap"/>
-         </StackPanel>
-        </StackPanel>
-        <StackPanel Grid.Column="3" Margin="0,0,12,0">
-         <TextBlock Text="胜率数据" Style="{StaticResource SettingsCopy}"/>
-         <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-          <Ellipse x:Name="DataDot" Width="7" Height="7" Margin="0,1,9,0" Fill="#C8AA6E"/>
-          <TextBlock x:Name="DataValue" Text="检测中" Style="{StaticResource SettingsValue}" TextWrapping="NoWrap"/>
-         </StackPanel>
-        </StackPanel>
-       </Grid>
-       <Border x:Name="WindowModeHint" Visibility="Collapsed" Margin="22,20,0,0" BorderBrush="#C8AA6E" BorderThickness="2,0,0,0" Padding="12,1,0,1">
-        <StackPanel>
-         <TextBlock x:Name="WindowModeAdvice" Foreground="#E8D3A1" FontWeight="Bold" FontSize="14" LineHeight="21"/>
-         <TextBlock Text="进入对局后按 Esc → 视频 → 窗口模式 → 无边框 → 确认" Foreground="#C8C3B6" Margin="0,5,0,0" FontSize="13" LineHeight="20"/>
-        </StackPanel>
-       </Border>
-       <CheckBox x:Name="Pause" Style="{StaticResource Check}" HorizontalAlignment="Left" Margin="22,38,0,0" IsEnabled="False" AutomationProperties.Name="暂停识别与推荐" ToolTip="暂停后收起游戏面板，随时可以继续。">
-        <TextBlock Text="暂停识别与推荐" Style="{StaticResource SettingsValue}"/>
-       </CheckBox>
-       <StackPanel Orientation="Horizontal" Margin="22,0,0,0">
-        <Button x:Name="Primary" Style="{StaticResource Action}" Margin="0,16,12,0" Visibility="Collapsed"/>
-        <Button x:Name="StatusFix" Content="前往启动与诊断" Style="{StaticResource Action}" Margin="0,16,0,0" Visibility="Collapsed"/>
+       <Border x:Name="CheckRule" Height="1" Background="#15C8AA6E" Margin="0,5,0,6"/>
+       <StackPanel x:Name="StatusIndicators">
+        <Grid x:Name="WindowModeHelp" MinHeight="37">
+         <Grid.ColumnDefinitions><ColumnDefinition Width="142"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+         <Grid x:Name="WindowModeIndicator" Background="Transparent" Focusable="True" ToolTipService.InitialShowDelay="350" ToolTipService.Placement="Top">
+          <TextBlock Text="无边框模式" VerticalAlignment="Center" Style="{StaticResource SettingsCopy}" FontWeight="SemiBold" Foreground="#E3DBC8"/>
+          <Grid Width="16" Height="16" Margin="91,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
+           <Ellipse x:Name="WindowModeDot" Width="6" Height="6" Fill="#A09B8C"/>
+           <Path x:Name="WindowModeOK" Visibility="Collapsed" Stroke="#D7B875" StrokeThickness="2.0" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M 2,8 L 6,12 L 14,3.5"/>
+          </Grid>
+         </Grid>
+         <TextBlock x:Name="WindowModeValue" Grid.Column="1" Style="{StaticResource SettingsCopy}" Text="检测中" VerticalAlignment="Center" Margin="0,0,10,0" Visibility="Collapsed" />
+         <TextBlock x:Name="WindowModeNote" Grid.Column="1" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="#B9B5A9"/>
+         <Button x:Name="WindowModeFix" Grid.Column="2" Style="{StaticResource Action}" MinWidth="84" MinHeight="28" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed"/>
+        </Grid>
+        <Grid x:Name="LaunchHelp" MinHeight="37">
+         <Grid.ColumnDefinitions><ColumnDefinition Width="142"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+         <Grid x:Name="LaunchIndicator" Background="Transparent" Focusable="True" ToolTipService.InitialShowDelay="350" ToolTipService.Placement="Top">
+          <TextBlock Text="启动联动" VerticalAlignment="Center" Style="{StaticResource SettingsCopy}" FontWeight="SemiBold" Foreground="#E3DBC8"/>
+          <Grid Width="16" Height="16" Margin="91,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
+           <Ellipse x:Name="LaunchDot" Width="6" Height="6" Fill="#A09B8C"/>
+           <Path x:Name="LaunchOK" Visibility="Collapsed" Stroke="#D7B875" StrokeThickness="2.0" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M 2,8 L 6,12 L 14,3.5"/>
+          </Grid>
+         </Grid>
+         <TextBlock x:Name="LaunchValue" Grid.Column="1" Style="{StaticResource SettingsCopy}" Text="检测中" VerticalAlignment="Center" Margin="0,0,10,0" Visibility="Collapsed" />
+         <TextBlock x:Name="LaunchNote" Grid.Column="1" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="#B9B5A9"/>
+         <Button x:Name="LaunchFix" Grid.Column="2" Style="{StaticResource Action}" MinWidth="84" MinHeight="28" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed"/>
+        </Grid>
+        <Grid x:Name="OcrHelp" MinHeight="37">
+         <Grid.ColumnDefinitions><ColumnDefinition Width="142"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+         <Grid x:Name="OcrIndicator" Background="Transparent" Focusable="True" ToolTipService.InitialShowDelay="350" ToolTipService.Placement="Top">
+          <TextBlock Text="中文识别" VerticalAlignment="Center" Style="{StaticResource SettingsCopy}" FontWeight="SemiBold" Foreground="#E3DBC8"/>
+          <Grid Width="16" Height="16" Margin="91,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
+           <Ellipse x:Name="OcrDot" Width="6" Height="6" Fill="#A09B8C"/>
+           <Path x:Name="OcrOK" Visibility="Collapsed" Stroke="#D7B875" StrokeThickness="2.0" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M 2,8 L 6,12 L 14,3.5"/>
+          </Grid>
+         </Grid>
+         <TextBlock x:Name="OcrValue" Grid.Column="1" Style="{StaticResource SettingsCopy}" Text="检测中" VerticalAlignment="Center" Margin="0,0,10,0" Visibility="Collapsed" />
+         <TextBlock x:Name="OcrNote" Grid.Column="1" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="#B9B5A9"/>
+         <Button x:Name="OcrFix" Grid.Column="2" Style="{StaticResource Action}" MinWidth="84" MinHeight="28" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed"/>
+        </Grid>
+        <Grid x:Name="DataHelp" MinHeight="37">
+         <Grid.ColumnDefinitions><ColumnDefinition Width="142"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+         <Grid x:Name="DataIndicator" Background="Transparent" Focusable="True" ToolTipService.InitialShowDelay="350" ToolTipService.Placement="Top">
+          <TextBlock Text="胜率数据" VerticalAlignment="Center" Style="{StaticResource SettingsCopy}" FontWeight="SemiBold" Foreground="#E3DBC8"/>
+          <Grid Width="16" Height="16" Margin="91,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
+           <Ellipse x:Name="DataDot" Width="6" Height="6" Fill="#A09B8C"/>
+           <Path x:Name="DataOK" Visibility="Collapsed" Stroke="#D7B875" StrokeThickness="2.0" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M 2,8 L 6,12 L 14,3.5"/>
+          </Grid>
+         </Grid>
+         <TextBlock x:Name="DataValue" Grid.Column="1" Style="{StaticResource SettingsCopy}" Text="检测中" VerticalAlignment="Center" Margin="0,0,10,0" Visibility="Collapsed" />
+         <TextBlock x:Name="DataNote" Grid.Column="1" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="#B9B5A9"/>
+         <Button x:Name="DataFix" Grid.Column="2" Style="{StaticResource Action}" MinWidth="84" MinHeight="28" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed"/>
+        </Grid>
+        <Grid x:Name="AdminHelp" MinHeight="37">
+         <Grid.ColumnDefinitions><ColumnDefinition Width="142"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+         <Grid x:Name="AdminIndicator" Background="Transparent" Focusable="True" ToolTipService.InitialShowDelay="350" ToolTipService.Placement="Top">
+          <TextBlock Text="管理员权限" VerticalAlignment="Center" Style="{StaticResource SettingsCopy}" FontWeight="SemiBold" Foreground="#E3DBC8"/>
+          <Grid Width="16" Height="16" Margin="91,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Left">
+           <Ellipse x:Name="AdminDot" Width="6" Height="6" Fill="#A09B8C"/>
+           <Path x:Name="AdminOK" Visibility="Collapsed" Stroke="#D7B875" StrokeThickness="2.0" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M 2,8 L 6,12 L 14,3.5"/>
+          </Grid>
+         </Grid>
+         <TextBlock x:Name="AdminValue" Grid.Column="1" Style="{StaticResource SettingsCopy}" Text="检测中" VerticalAlignment="Center" Margin="0,0,10,0" Visibility="Collapsed" />
+         <TextBlock x:Name="AdminNote" Grid.Column="1" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="#B9B5A9"/>
+         <Button x:Name="AdminFix" Grid.Column="2" Style="{StaticResource Action}" MinWidth="84" MinHeight="28" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed"/>
+        </Grid>
        </StackPanel>
       </StackPanel>
       <StackPanel x:Name="DataView" Visibility="Collapsed" MaxWidth="600">
@@ -318,39 +454,37 @@ SOFTWARE.
         <TextBlock x:Name="DataBatch" Grid.Column="1" Margin="13,3,0,0" VerticalAlignment="Center" Style="{StaticResource SettingsValue}" Foreground="#C8AA6E"/>
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
          <Ellipse Width="7" Height="7" Margin="0,1,8,0" Fill="{Binding Fill,ElementName=DataDot}"/>
-         <TextBlock Text="{Binding Text,ElementName=DataValue}" Style="{StaticResource SettingsValue}"/>
+         <TextBlock x:Name="ActiveDataState" Text="检测中" Style="{StaticResource SettingsValue}"/>
         </StackPanel>
        </Grid>
        <TextBlock x:Name="DataWarning" Style="{StaticResource SettingsValue}" Foreground="#E4AE9B" Margin="0,9,0,0" Visibility="Collapsed"/>
-       <UniformGrid Columns="3" Margin="0,25,0,0">
+       <StackPanel Orientation="Horizontal" Margin="0,15,0,0">
+        <TextBlock Text="胜率统计截至" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center"/>
+        <TextBlock x:Name="DataSnapshot" Style="{StaticResource SettingsValue}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+        <TextBlock Text="（北京时间）" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center"/>
+       </StackPanel>
+       <Border Margin="0,20,0,0" Padding="0,14,0,0" BorderThickness="0,1,0,0" BorderBrush="#303A3F">
         <StackPanel>
-         <TextBlock Text="数据截止" Style="{StaticResource SettingsCopy}"/>
-         <TextBlock x:Name="DataSnapshot" Margin="0,5,0,0" Style="{StaticResource SettingsValue}"/>
-        </StackPanel>
-        <StackPanel>
-         <StackPanel Orientation="Horizontal">
-          <TextBlock Text="上次检查" Style="{StaticResource SettingsCopy}"/>
-          <TextBlock x:Name="DataCheckResult" Style="{StaticResource SettingsCopy}" Margin="9,0,0,0" Foreground="#C8AA6E"/>
+         <Grid>
+          <TextBlock Text="数据包同步记录" Style="{StaticResource SettingsValue}"/>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+           <TextBlock x:Name="DataSchedule" Style="{StaticResource SettingsCopy}"/>
+           <TextBlock Text="  ·  对局中暂停" Style="{StaticResource SettingsCopy}"/>
+          </StackPanel>
+         </Grid>
+         <StackPanel x:Name="LastDataCheck" Orientation="Horizontal" Margin="0,6,0,0">
+          <TextBlock Text="本机上次检查" Style="{StaticResource SettingsCopy}"/>
+          <TextBlock x:Name="DataChecked" Style="{StaticResource SettingsCopy}" Margin="12,0,0,0"/>
+          <TextBlock x:Name="DataCheckResult" Style="{StaticResource SettingsCopy}" Margin="12,0,0,0" Foreground="#C8AA6E"/>
          </StackPanel>
-         <TextBlock x:Name="DataChecked" Margin="0,5,0,0" Style="{StaticResource SettingsValue}"/>
-        </StackPanel>
-        <StackPanel>
-         <TextBlock Text="自动更新" Style="{StaticResource SettingsCopy}"/>
-         <TextBlock x:Name="DataSchedule" Margin="0,5,0,0" Style="{StaticResource SettingsValue}"/>
-        </StackPanel>
-       </UniformGrid>
-       <TextBlock Text="时间均为北京时间。对局中暂停更新。" Style="{StaticResource SettingsCopy}" Margin="0,10,0,0"/>
-       <Border Margin="0,17,0,0" Padding="0,12,0,0" BorderThickness="0,1,0,0" BorderBrush="#303A3F">
-        <StackPanel>
-         <TextBlock Text="自动同步记录" Style="{StaticResource SettingsValue}"/>
          <Grid Margin="0,8,0,4">
           <Grid.ColumnDefinitions><ColumnDefinition Width="192"/><ColumnDefinition Width="210"/><ColumnDefinition Width="92"/><ColumnDefinition/></Grid.ColumnDefinitions>
-          <TextBlock Text="检查时间" Style="{StaticResource SettingsCopy}"/>
+          <TextBlock Text="检查时间（北京时间）" Style="{StaticResource SettingsCopy}"/>
           <TextBlock Grid.Column="1" Text="同步结果" Style="{StaticResource SettingsCopy}"/>
           <TextBlock Grid.Column="2" Text="国服版本" Style="{StaticResource SettingsCopy}"/>
           <TextBlock Grid.Column="3" Text="数据批次" Style="{StaticResource SettingsCopy}"/>
          </Grid>
-         <ScrollViewer x:Name="HistoryScroll" MaxHeight="144" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" HorizontalContentAlignment="Stretch" AutomationProperties.Name="自动同步记录">
+         <ScrollViewer x:Name="HistoryScroll" MaxHeight="144" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" HorizontalContentAlignment="Stretch" AutomationProperties.Name="数据包同步记录">
           <StackPanel x:Name="HistoryRows"/>
          </ScrollViewer>
         </StackPanel>
@@ -442,6 +576,7 @@ SOFTWARE.
         </Grid>
        </Border>
       </StackPanel>
+      <Grid x:Name="UninstallView" Visibility="Collapsed"/>
       <StackPanel x:Name="AutoLaunchView" Visibility="Collapsed">
        <Grid>
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

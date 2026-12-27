@@ -81,6 +81,7 @@ internal sealed partial class RuneLibrary {
     }
     void BeginEdit(RuneBuild from,bool duplicate){
         if(edit!=null || (from!=null && from.Archived))return;
+        if(updateActive!=null && updateActive()){count.Text="助手正在更新，请稍后编辑";return;}
         if(unreadable){count.Text="个人文件无法读取，已保护原文件";return;}
         bool existing=from!=null && !duplicate;
         edit=new Plan{id=existing?from.Id:"user-"+Guid.NewGuid().ToString("N"),heroId=selectedHero};

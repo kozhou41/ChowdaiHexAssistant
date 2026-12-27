@@ -8,10 +8,20 @@
 
 The interface and card recognition target Simplified Chinese. The Chinese menu labels below match the app. In these menus, 符文 refers to the Augments offered during the match.
 
-1. **Download and run** the versioned EXE under Assets, such as `HextechAssistant-0.1.94.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
+1. **Download and run** the versioned EXE under Assets, such as `HextechAssistant-0.2.26.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
 2. **Check OCR.** In 运行状态 (Status), check that Chinese OCR is ready and the win rate data is loaded. If OCR is missing, open 启动与诊断 → 中文识别 and click 安装 Windows 中文识别. Follow the Windows prompts. Installation may require internet access and system approval.
 3. **Use Borderless mode.** In a match, go to **Esc → Video → Window Mode → Borderless → Confirm**. This lets the overlay appear above the game. The app reads this setting and leaves changes to you.
 4. **Choose how the app starts and exits.** Both options under 启动与诊断 → 游戏联动 are on by default for a new installation. You can change either independently. Updates keep your preferences.
+
+### Administrator access at launch
+
+When you launch the installed app yourself or it opens with League, it requests administrator access if your Windows account supports elevation. Windows may ask you to approve this each time the app starts. If you decline, the app continues with standard permissions. It will not automatically prompt again for a separate keyboard helper during that session.
+
+Check 运行状态 → 管理员权限 (Status → Administrator access).
+
+- **已开启 (Enabled)** means the app itself is running as administrator. This helps it read information from an elevated League client and detect `~` in game.
+- **普通权限 (Standard)** means champion select details or the `~` shortcut may be unavailable. To retry full access, quit from the system tray and reopen 海斗小抄 from the Start menu.
+- **仅按键检测 (Key detection only)** means only the component that detects `~` has administrator access. The main app still runs with standard permissions. When 授权按键检测 is available, you can request this limited option. You can also open the playbook from the round icon in game.
 
 <details>
 <summary>Verify the download and find your local installation</summary>
@@ -19,7 +29,7 @@ The interface and card recognition target Simplified Chinese. The Chinese menu l
 Open PowerShell in the download folder. Adjust the filename if needed.
 
 ```powershell
-Get-FileHash -LiteralPath .\HextechAssistant-0.1.94.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\HextechAssistant-0.2.26.exe -Algorithm SHA256
 ```
 
 Compare the entire hash for the same file and release. If it differs, do not run the file. Download it again from the release page.
@@ -32,17 +42,23 @@ The first manual launch saves a copy under `%LOCALAPPDATA%\LOLHextechAssistant\a
 
 Overlays appear only in **ARAM: Mayhem**, including custom games set to that mode. They stay hidden in regular ARAM, Summoner’s Rift and Co-op vs. AI matches.
 
-During champion select, the app checks the current session’s game mode or queue through the League client API. Once the match starts, it checks the mode through the in-game API. If the mode is unclear, overlays stay hidden until the app can confirm it. The desktop database remains available.
+During champion select, the app first asks the League client for the mode, team and initial champion choices. If the client API is unavailable, it can check the current client’s Champ Select logs. Keep the selection window in the foreground so the app can match each candidate to its card. Once the match starts, the app checks the mode again through the in-game API. Overlays stay hidden until the mode is confirmed. The desktop database remains available.
 
-Hold `~` to view the playbook and release it to hide it. Click the round icon on the right to pin it. Press **Esc** to close it.
+### Tab, shop and playbook
+
+- **Scoreboard.** Hold **Tab** to view a recommended build for your champion and release it to hide the strip. Press **← / →** to switch builds. The shop follows your selection. The strip does not accept clicks.
+- **Shop.** The right column follows the current build’s purchase order. Check marks reflect your inventory in the game API. Sold items no longer count, and check marks may be missing if the app cannot read your inventory. Press **Shift + ← / →** in the shop or during Augment selection to switch builds.
+- **Playbook.** Hold `~` to open it and release the key to hide it. Click the round icon on the right to pin it. Press **Esc** to close it.
+
+Your champion, level and items come from the game API. Tab, the shop and the playbook display guides stored on your PC, statistical builds or personal builds you have enabled. The app can identify some active Augments in summoner spell slots, but the API does not provide a complete list of your picks. **Treat the Augments in the strip as suggestions.** Check the game itself to see what you have taken.
 
 ## Augment highlights
 
 - **Arrows** mark the highest win rate in the hand. The comparison requires at least two regular Augments with data. A tie for first at one decimal place gets no arrows.
-- **A beam** marks a core Augment missing from your build. With no build selected, the app checks the builds shown in the match. Alternatives alone do not trigger a beam.
+- **A beam** marks a core Augment in the current build. With no build selected, the app checks the builds shown in the match. Alternatives alone do not trigger a beam.
 - **An ability upgrade flash** marks a card that meets both conditions.
 
-After a reroll, the app reads the new names. Sparkles on the card frame remain after the initial animation. The blue hover outline has its own setting.
+The app reads card names locally and checks again after a reroll. Some details may appear later while cards are changing or their names are covered. Sparkles on the card frame remain after the initial animation. The blue hover outline has its own setting.
 
 In 助手设置 → 符文选卡, preview card layouts, choose full, static or no recommendation effects, and control sound and volume separately. Under 选人与加载 and 局内显示, you can toggle bench ranks, team win rates, build suggestions, loading data, the Tab strip and the shop panel.
 
@@ -68,7 +84,7 @@ In 助手设置 → 符文选卡, preview card layouts, choose full, static or n
 - **Start with an Augment.** In 数据库 → 符文, search by name, mechanic or effect. See which champions often finish games with it and how those games turn out.
 - **Make a build.** On a champion page choose 复制 (Copy) or ＋ 新建 (New). Edit core picks, alternatives, items and strategy. Choose 存为草稿 (Save draft) or 保存并上场 (Save and enable). You can set a default for the champion. Personal builds stay on this PC, with up to four active per champion.
 
-Version 0.1.94 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
+Version 0.2.26 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
 
 The database keeps the complete list. In a match, up to five builds appear. Guides and enabled personal builds share the first four slots. The final slot is reserved for 高胜率组合, a fallback based on individual Augment and item statistics. **There is no measured win rate for the build as a whole.**
 
@@ -88,7 +104,11 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 ## Updates and troubleshooting
 
-**App updates.** From 0.1.87 the app checks for a new version once per launch. A notification opens [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest), where you can download and run the new EXE. Click 检查程序更新 to check again. If the check fails on 0.1.86, download 0.1.87 or later manually once.
+**Upgrading from 0.1.94.** Click 下载新版 0.2.26 in the lower left or use the notification to open GitHub. Download the new EXE from Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and run it once. You can skip uninstalling the old version. If you see a message that the old app is still running, quit it from the system tray and reopen the new EXE.
+
+**How does 0.2.26 update?** The installed app checks once when you start it manually or it launches with League. Restoring the window from the system tray does not repeat the check. Hover over 检查程序更新 at the bottom left for the last result or click it to check again. Progress appears below the button and in a notification at the bottom right. If a new version is available, the app displays download progress, verifies the file and restarts automatically. This can happen during a match. Overlays may disappear briefly while League keeps running. Save or cancel any build edits first. If game data is syncing, the app update waits for it to finish.
+
+**What happens to my settings and old versions?** Under the same Windows account, the new version keeps saved settings and personal builds. If launch with League was enabled, it now opens the new version. If it was off, it stays off. Once the new version starts successfully, it cleans up verified older installations and caches. Downloaded EXEs, copies you made elsewhere and files still in use may remain. Use 海斗小抄 in the Start menu going forward. If the download or verification fails, the current version stays in place.
 
 **Game data.** [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) checks upstream hourly. Verified statistics and matching game definitions go to the [data branch](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data). The app checks hourly while idle and keeps the last valid copy during a match or if a download fails. The date in the footer is the statistical cutoff, not the time of the last check. The Data Updates page (启动与诊断 → 数据更新) shows the time, batch and last 50 local sync results, including checks that found no new data. New builds from creators are curated separately.
 
@@ -104,6 +124,15 @@ After a verified sync, recommendations drop unavailable augments and completed i
 | Overlays are missing | Confirm that the match is ARAM: Mayhem. Check whether recognition is paused, the game is in Borderless mode and the relevant panel is enabled in 助手设置. |
 | Cards appear without highlights | Check OCR, data status and effect settings. Wait for recognition after rerolling. Ties, missing comparisons and a lack of core matches can leave cards unmarked. |
 | Launching or exiting with League fails | Open the client, click 重新检测 under 启动与诊断 → 游戏联动 and check the two independent switches. |
+| Holding `~` does nothing | Bring the game to the foreground and check 运行状态 → 管理员权限. If available, choose 授权按键检测 to authorize just the keyboard helper. You can also open the playbook from the round icon on the right. |
+
+## Uninstall
+
+1. Open 启动与诊断 → 卸载, or find 海斗小抄 under Apps in Windows Settings and choose Uninstall.
+2. **Personal settings and builds are permanently deleted by default.** Check 保留个人设置和自建套路 to keep them for a future installation.
+3. Choose 一键卸载, review the message and click 确认卸载. The app exits and removes verified installations for the current Windows user, launch integration, shortcuts, caches and logs. League, WeGame and Windows OCR stay installed.
+
+The uninstaller also checks the top level of Desktop and Downloads for original installers. It removes only copies whose names and contents match a known package. Copies in subfolders or elsewhere, and files the app cannot verify, may remain. If removal is incomplete, quit any old versions and follow the prompt to retry. Deleting only the downloaded EXE or a shortcut leaves the installed app and launch integration in place.
 
 ## Local data and feedback
 

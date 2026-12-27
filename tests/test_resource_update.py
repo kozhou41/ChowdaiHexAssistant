@@ -425,7 +425,7 @@ class ResourceReplay(unittest.TestCase):
         (self.cache / 'history.json').unlink()
         self.check('updated', force=False)
         self.assertEqual(self.history(), [dict(at=first['checkedAt'], state='updated',
-                                             patch='16.25', seq=29, reason='')])
+                                             patch='16.25', seq=29, reason='', change='snapshot')])
         self.check('current')
         self.check('current', force=False)
         self.check('current', force=False)
@@ -433,6 +433,23 @@ class ResourceReplay(unittest.TestCase):
         self.check('deferred-game', busy=lambda: True)
         self.check('deferred-game', busy=lambda: True)
         self.assertEqual([r['state'] for r in self.history()], ['deferred-game', 'current', 'updated'])
+
+    def test_stats_vs_package_history(self):
+        # Source digests, not batch labels alone, distinguish corrected statistics.
+        data = dict(patch='16.24', snapshotAt='2026-12-23T11:00:00+08:00',sourceSeq=29,
+                    sourceFiles={name:dict(sha256='a'*64) for name in update.NAMES})
+        self.assertEqual(update._change_kind(data, dict(data,knowledgeBaseRevision='b'*64)), 'metadata')
+        changed = dict(data,sourceFiles=dict(data['sourceFiles']))
+        changed['sourceFiles']['heroes.json']=dict(sha256='b'*64)
+        self.assertEqual(update._change_kind(data,changed),'revision')
+        self.assertEqual(update._change_kind(data,dict(data,sourceFiles={})), 'package')
+        legacy = dict(state='updated', at='2026-12-23T03:00:00+00:00', patch=data['patch'], seq=29, reason='')
+        self.assertEqual(legacy,update._history_row(legacy,stored=True))
+        for kind in ('metadata','revision','snapshot','package'):
+            record = dict(legacy,change=kind)
+            self.assertEqual(record,update._history_row(record,stored=True))
+        self.assertNotIn('change',update._history_row(dict(legacy,change='junk'),stored=True))
+        self.assertNotIn('change',update._history_row(dict(legacy,state='current',change='metadata'),stored=True))
 
     def test_history_failure_privacy_and_corruption(self):
         self.cache.mkdir(parents=True)

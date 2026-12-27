@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 SRC = Path(__file__).resolve().parent / 'src'
 sys.path.insert(0, str(SRC))
@@ -19,7 +19,9 @@ def scan_code():
     source = Path(scan_flow.__file__).with_name('watch_slots.py')
     tree = ast.parse(source.read_text(encoding='utf-8'))
     funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and n.name in ('merge_title_precheck', 'publish_names', 'publish_unreadable')]
+             and n.name in ('merge_title_precheck', 'publish_names', 'publish_unreadable', 'title_read_due')]
+    env = dict(Image=Image, title_region=scan_flow.title_region)
+    exec(compile(ast.Module(body=funcs, type_ignores=[]), str(source), 'exec'), env)
     scan = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
                 and ast.unparse(n.test) == 'now >= next_capture')
     # Keep the actual decision, recognition, focus check and publication path.
@@ -27,14 +29,40 @@ def scan_code():
                 if ast.unparse(n) == 'publish_names(captured_at, names_schedule.visible_names, choice_kind)')
     loop = ast.parse('for _ in range(1): pass').body[0]
     loop.body = scan.body[:stop + 1]
-    return compile(ast.Module(body=funcs + [loop], type_ignores=[]), str(source), 'exec')
+    return compile(ast.Module(body=funcs + [loop], type_ignores=[]), str(source), 'exec'), env['title_read_due']
 
 
-SCAN = scan_code()
+SCAN, title_read_due = scan_code()
 OLD = ('A', 'B', 'C')
 
 
 class TitleScan(unittest.TestCase):
+    def test_missing_title_ignores_gap_motion_but_reads_the_first_new_glyph(self):
+        for count in (3, 4):
+            with self.subTest(cards=count):
+                offset = 192
+                frames = [(offset + i*120, 0, 100, 140) for i in range(count)]
+                image = Image.new('RGB', (count*120, 32), 'black')
+                draw = ImageDraw.Draw(image)
+                for i in range(count-1):
+                    draw.rectangle((i*120+35, 10, i*120+42, 20), fill='white')
+                schedule = NameSchedule()
+                def due(t):
+                    schedule.observe_titles(image, frames, offset)
+                    return title_read_due(schedule, image, frames, offset, t)
+                self.assertTrue(due(0))
+                schedule.recognized(0, False, 0)
+                draw.rectangle((101, 0, 117, 31), fill='white')
+                self.assertFalse(due(.08))
+                self.assertTrue(due(.21))  # normal retry is still due
+                schedule.recognized(.21, False, 0)
+                x = (count-1)*120+35
+                draw.rectangle((x, 10, x+7, 20), fill='white')
+                self.assertTrue(due(.29))
+                schedule.recognized(.29, False, 0)
+                draw.rectangle((x+25, 10, x+32, 20), fill='white')
+                self.assertTrue(due(.37))  # a second change before verification
+
     def run_scan(self, *, change=.12, result=OLD, focus=True, occluded=False,
                  ink=True, due=True, page_changed=False, retake_same=True, gap=True):
         obs, schedule = ChoiceObservation(), NameSchedule()
@@ -51,7 +79,9 @@ class TitleScan(unittest.TestCase):
         events = []
         self.events = events
 
-        def read(*args):
+        def read(*args, masked_slots, assistant_masked):
+            self.assertEqual(masked_slots, {1} if occluded else set())
+            self.assertFalse(assistant_masked)
             events.append('ocr')
             if result is None:
                 raise RuntimeError('OCR unavailable')
@@ -64,6 +94,7 @@ class TitleScan(unittest.TestCase):
                 events.append('reroll')
 
         env = dict(names_schedule=schedule, observation=obs, log=log, reader=Mock(read=read, shard_slots=()),
+                   Image=Image, title_region=scan_flow.title_region,
                    frames=[(i*100, 0, 100, 140) for i in range(3)], nbox={'left': 0},
                    view_left=0, F=1, W=300, title_band=lambda: Image.new('L', (300, 32)),
                    title_covers=set, covered_title_slots=lambda *_: {1} if occluded else set(),

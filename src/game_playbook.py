@@ -138,8 +138,9 @@ class _Crest(ui.Canvas):
 class _Section(_Crest):
     """Content on an existing backplate, with its own local drawing coordinates."""
     def __init__(self,w,h,scale):
-        ui.Canvas.__init__(self,w,h,scale)
-        self.image.paste((0,0,0,0),(0,0,*self.image.size))
+        # The surface starts transparent. Skip drawing and clearing a full
+        # background before painting the manual, banner or dock.
+        ui.Canvas.__init__(self,w,h,scale,frame=False)
 
 
 _LILAC = (231, 217, 248)

@@ -45,16 +45,17 @@ from panel_design import POPUP_HEIGHT, HEIGHT, STRATEGY_HEIGHT
 from panel_phase_views import draft_page_count
 from live_advisor import ADVICE, STOP
 from win_overlay import (DraftWindow, Panel, choice_visibility_occlusions, find_game,
-                         foreground, foreground_target, passive_choice_target, _window_pid, pump)
+                         foreground, foreground_target, passive_choice_target, _window_pid, pump, _manual_hold)
 from overlay_policy import DisplayPolicy, JsonTail, panel_scale
 from overlay_hotkey import PageHotkey
+from playbook_interaction import BOOK_KEY
 from client_playbooks import champion_routes, personal_revision, DraftChoice
-from playbook_overlay import (GamePreferences, PlaybookHUD, ScoreboardProbe, guide_scene,
+from playbook_overlay import (GamePreferences, PlaybookHUD, ScoreboardProbe, guide_scene, live_panel_state,
                               read_game_settings, scoreboard_visible, wait_tab_edge)
 from choice_square_light import DEFAULT_STYLE as CLIP_STYLE
 from choice_glow_hud import (ChoiceLights, PRESENT_FRAME_SECONDS, PRESENT_IDLE_SECONDS,
                              recommendations as glow_recommendations, same_confirmed_layout_hand)
-from choice_hover import ChoiceHover, game_cursor, hovered_card
+from choice_hover import ChoiceHover, game_cursor, hovered_card, surface as hover_surface
 from choice_results import current_offer
 from loading_card_readings import LoadingReadings
 from game_status_badge import GameStatusBadge
@@ -119,9 +120,19 @@ def game_visible():
         return False
 
 
+def _input_clock(ms):
+    return time.strftime("%T", time.localtime(ms // 1000)) + f".{ms % 1000:03d}"
+
+
 def log(msg):
+    # Preserve the existing date prefix for all log readers.
+    if msg.startswith(("玩法键 ", "玩法手册", "计分板推荐", "计分板未显示")):
+        msg += " 记录时刻=" + _input_clock(time.time_ns() // 1_000_000)
     line = f'[{time.strftime("%F %T")}] {msg}'
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except OSError:
+        pass
     try:
         with open(SELFCHECK_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
@@ -169,6 +180,43 @@ def _capture_rgb(shot):
     return Image.frombytes('RGB', shot.size, shot.rgb)
 
 
+def _card_frame(shot):
+    """Keep the native full capture for exact local RGB crops and the rail thumbnail."""
+    import choice_layout
+    import numpy as np
+    raw = getattr(shot, 'raw', None)
+    w, h = shot.size
+    if isinstance(raw, (bytes, bytearray, memoryview)) and memoryview(raw).nbytes == w*h*4:
+        return choice_layout.CardSample((w, h), (0, 0), np.frombuffer(raw, np.uint8).reshape(h, w, 4))
+    return _capture_rgb(shot)
+
+
+def _record_footer(retry, key, shower, dismissed, started):
+    layout = shower.choice_probe or {}
+    lane = shower.choice_detail_lane
+    placed = shower.inline_placed and not layout.get('needsFooterProbe')
+    # A transient highlight over a known card is worth checking early. Missing
+    # frames and explicit tooltips retain the more conservative retry cadence.
+    probe = bool(layout.get('needsFooterProbe') and not lane)
+    rows = shower.choice_glow_input[1] if shower.choice_glow_input else ()
+    bands = layout.get('bands') or ()
+    missing = [i+1 for i, row in enumerate(rows) if row['id'] is not None and
+               (not shower.inline_placed or (not lane and (i >= len(bands) or not bands[i])))]
+    diagnostic = retry.record(key, placed or dismissed, time.monotonic(),
+                              footer=probe, started=started, missing_count=len(missing))
+    if dismissed or not layout.get('needsFooterProbe'):
+        layout.pop('_footerRechecks', None)
+    elif probe and diagnostic and diagnostic['nextMs'] is None and layout.get('_footerWitnesses'):
+        # One per missing slot plus one spare for a transient change. No timer.
+        layout['_footerRechecks'] = len(layout['_footerWitnesses']) + 1
+    if not diagnostic or dismissed:
+        return
+    reason = ('detail' if lane else 'frame_missing' if not layout else
+              'no_safe_gap' if probe else 'ready' if placed else 'upload')
+    diagnostic.update(at=round(time.time(), 3), count=len(rows), missing=missing, reason=reason)
+    log('卡底补位 ' + json.dumps(diagnostic, separators=(',', ':')))
+
+
 def _read_card_layout(capture, rect, count, heights, rows, style, measure_live, retry=None):
     """Use one partial read on verified geometry. Re-evaluate the whole scene on fallback."""
     import choice_layout
@@ -180,7 +228,7 @@ def _read_card_layout(capture, rect, count, heights, rows, style, measure_live, 
                 if frame is None:
                     continue
             else:
-                frame = _capture_rgb(capture.grab(dict(left=l, top=t, width=r-l, height=b-t)))
+                frame = _card_frame(capture.grab(dict(left=l, top=t, width=r-l, height=b-t)))
         try:
             with METRICS.span('card_locate'):
                 layout = choice_layout.locate(frame, expected_count=count, footer_heights=heights)
@@ -258,7 +306,7 @@ def probe_choice_exit(target, frames, pressed, cancelled):
     return False
 
 
-def probe_choice_visibility(rect, frames, occlusions, inspect_lane, tail_occlusions=()):
+def probe_choice_visibility(rect, frames, occlusions, inspect_lane, tail_occlusions=(), witness=None):
     import choice_layout
     started = time.perf_counter()
     # The capture owns its GDI DC on the worker thread. A capture error
@@ -276,6 +324,9 @@ def probe_choice_visibility(rect, frames, occlusions, inspect_lane, tail_occlusi
                     from scan_flow import page_frames
                     found = page_frames(capture, rect, len(frames), occlusions, active_count=len(frames))
                     present = len(found) == len(frames)
+            if present and inspect_lane and witness:
+                lane, cleared = choice_layout.captured_detail_lane(capture, rect, frames, witness)
+                return present, lane, time.perf_counter()-started, cleared
             lane = choice_layout.captured_detail_lane(capture, rect, frames) if present and inspect_lane else None
         return present, lane, time.perf_counter()-started
     except (OSError, ValueError, RuntimeError, mss.exception.ScreenShotError):
@@ -368,6 +419,8 @@ class Shower:
             self.dismissed_views[panel.view_kind]=panel.display_visit
             panel.hide()
             if panel.view_kind == 'inline' and self.mode == 'pick' and self.panel:
+                if self.choice_probe:
+                    self.choice_probe.pop('_footerRechecks', None)
                 self.panel.hide()
             if panel.view_kind == 'draft':
                 self.hide_draft()
@@ -434,8 +487,33 @@ class Shower:
         if self._choice_probe_worker is not None:
             self._choice_probe_worker.shutdown(cancel_futures=True)
             self._choice_probe_worker = self._pending_choice_probe = None
+        self.release_capture()
+
+    def release_capture(self):
+        """Drop the main thread's screen buffer without stopping the workers."""
         if self._choice_capture is not None:
-            self._choice_capture.close();self._choice_capture=None
+            capture, self._choice_capture = self._choice_capture, None
+            capture.close()
+
+    def shed_surfaces(self, guide, *, critical):
+        # Preserve match identity, current build and user preferences. In
+        # particular, a low-memory interval is not evidence of a match ending.
+        if critical:
+            self.hide()
+            guide.hide()
+            guide.shop_anchor = guide.probe = guide.shop_tooltip = None
+            guide.next_probe = 0
+            if self._pending_choice_probe is not None:
+                self._pending_choice_probe[0].cancel()
+                self._pending_choice_probe = None
+            self.measured_choice = self.guide_frames = self.guide_probe_key = None
+            self.choice_probe_at = self.guide_probe_at = 0
+        if not guide.context or guide.context[1] != 'tab':
+            guide.invalidate_tab()
+        if critical or self.mode != 'pick':
+            hover_surface.cache_clear()
+            panel_design.augment_icon.cache_clear()
+        self.release_capture()
 
     def panel_for(self):
         target = foreground_target() if self.frame_target is _UNBOUND else self.frame_target
@@ -468,13 +546,13 @@ class Shower:
         width, height = panel_design.layout_spec(state, event)
         return self.scale(height, width,state)
 
-    def show(self, ev, *, retry_footer=False, resume_choice_entry=False):
+    def show(self, ev, *, retry_footer=False, resume_choice_entry=False, retry_only=False):
         if not self.owner_visible():
             return False
         p = self.panel_for()
         count=4 if len(ev.get('slots') or [])==4 else 3
+        was_placed = getattr(self, 'inline_placed', False)
         self.inline_placed=False
-        p.inline_anchor=None
         mini=getattr(self,'comparison_panel',None)
         if getattr(p,'target_kind',None)=='game':
             try:
@@ -521,14 +599,32 @@ class Shower:
                 elif not measure_live and geometry_key[0] and (layout := self.reroll_layout(geometry_key, p.target_rect, heights)):
                     METRICS.count('reroll_geometry_reused')
                 else:
-                    layout, self.choice_detail_lane = _read_card_layout(
-                        self.choice_capture(), p.target_rect, count, heights, rows, style,
-                        measure_live, previous if measure_again else None)
+                    try:
+                        layout, self.choice_detail_lane = _read_card_layout(
+                            self.choice_capture(), p.target_rect, count, heights, rows, style,
+                            measure_live, previous if measure_again else None)
+                    finally:
+                        # MSS keeps its last GDI bitmap. Live play next probes much
+                        # smaller strips, so retire this large bitmap before rendering.
+                        if self.frame_target is not _UNBOUND:
+                            self.release_capture()
                     if geometry_key[0] and layout and layout.get('footerHeights'):
                         self.measured_choice = geometry_key, layout['frames']
                 self.choice_probe=layout
                 self.choice_layout_key = key
                 self.choice_redraw=False
+                # Keep a verified partial row and its ranks on screen while
+                # probing the remaining slots. Never carry them to another hand.
+                if (retry_only and measure_again and layout and not self.choice_detail_lane
+                        and layout.get('needsFooterProbe') and layout['frames'] == previous['frames']
+                        and layout.get('bands') == previous.get('bands')
+                        and (not layout.get('bands') or (was_placed and mini and mini.visible))
+                        and p.visible and self.owner_visible()):
+                    previous['_footerWitnesses'] = layout.get('_footerWitnesses', ())
+                    self.choice_probe = previous  # Preserve an in-flight visibility check.
+                    self.inline_placed = was_placed
+                    return True
+                p.inline_anchor=None
                 if layout and self.choice_detail_lane == 'below':
                     layout=choice_layout.detail_layout(layout)
                 elif self.choice_detail_lane == 'blocked':
@@ -564,12 +660,16 @@ class Shower:
                         p.hide()
                     self.mode='pick'
                     if self.inline_placed:
+                        obstacles = layout.get('_fullSizeBlocked')
+                        fit_note = f"原尺寸受阻={obstacles} " if obstacles and not self.choice_detail_lane else ""
                         log(f"选卡统计：{count} 张，卡底档位={layout.get('footerHeights')}，"
-                            f"详情显示位置={self.choice_detail_lane} 牌组={ev.get('offerId')} "
+                            f"详情显示位置={self.choice_detail_lane} {fit_note}牌组={ev.get('offerId')} "
                             f"卡={[row['id'] for row in rows]} 文字提交时间={text_at:.3f}")
                     return True
             except (OSError,ValueError,ImportError,RuntimeError) as e:
                 log('卡内位置未确认：'+type(e).__name__)
+                self.choice_probe = self.choice_layout_key = None
+                self.inline_placed = False
         if mini: mini.hide()
         p.hide()
         self.mode = 'pick'
@@ -632,7 +732,7 @@ class Shower:
             return
         l,t,r,b=target[1]
         scale=min((r-l)/1226,(b-t)/692)
-        if scale < .45:
+        if scale <= 0:
             self.hide_draft_right()
             return
         previous=getattr(self,'draft_right_key',None)
@@ -646,7 +746,16 @@ class Shower:
         key=(hero,target,getattr(self,'draft_route',0),*version)
         if previous==key and (self.draft_right_empty or self.draft_right.desired):
             return
-        result=render_right(hero,key[2],scale)
+        # Keep compact clients readable when the monitor has room to the right.
+        # A narrow window alone must not turn off the route panel.
+        mon = self.panel.mon
+        outside = larger = None
+        if scale*12 < 6 and isinstance(mon,dict) and mon.get('left',0)+mon.get('width',0) > r:
+            larger = render_right(hero,key[2],.75)
+            if (larger and r+larger[0].width <= mon['left']+mon['width']
+                    and larger[0].height <= mon['height']):
+                outside = (r-l, max(mon['top'],min(t,mon['top']+mon['height']-larger[0].height))-t)
+        result = larger if outside is not None else render_right(hero,key[2],scale)
         if not result:
             self.hide_draft_right()
             self.draft_right_key=key
@@ -660,7 +769,7 @@ class Shower:
         panel.mon=self.panel.mon
         panel.target_hwnd,panel.target_rect,panel.target_kind=target
         panel.view_kind='draft-right'
-        panel.inline_anchor=(r-l-image.width,round(34*scale))
+        panel.inline_anchor=outside or (r-l-image.width,round(34*scale))
         if panel.show_image(image,hotspots=controls):
             self.draft_right_key=key
 
@@ -682,6 +791,31 @@ class Shower:
         self.draft_slot_layout = None
         self.draft_art = None
 
+    def release_draft_assets(self):
+        # Only a confirmed match ends the lifetime of the draft surfaces.
+        # A focus change, hover, stale state or short API gap must not do so.
+        reader = getattr(self, 'draft_initial', None)
+        if reader is not None:
+            self.draft_initial = None
+            reader.close()
+        for name in ('draft_panel', 'draft_right'):
+            panel = getattr(self, name, None)
+            if panel is not None:
+                panel.close()
+                setattr(self, name, None)
+        self.draft_right_key = self.draft_art = self.draft_painted = None
+        # Avoid importing client-only dependencies when attaching mid-match.
+        for name, caches in (
+            ('draft_attached', ('_strip', '_portrait_at')),
+            ('draft_bench_geometry', ('_reference_patch',)),
+            ('initial_draft_cards', ('_reference',)),
+            ('draft_sheet_views', ('_medal_face',)),
+        ):
+            module = sys.modules.get(name)
+            if module is not None:
+                for key in caches:
+                    getattr(module, key).cache_clear()
+
     def refresh_initial_draft(self, owner, target, draft, now, focused):
         from initial_draft_cards import InitialDraftCards
 
@@ -696,7 +830,8 @@ class Shower:
             readings = None
         elif focused:
             readings = cards.find(target, choices, self.choice_capture, now=now,
-                                  read_titles=draft.get('readInitialTitles') is True)
+                                  read_titles=draft.get('readInitialTitles') is True,
+                                  release_capture=self.release_capture)
         elif cards.scope == (target, tuple(sorted(choices))):
             readings = cards.painted
         else:
@@ -719,9 +854,49 @@ class Shower:
         elif self.draft_panel and self.draft_panel.desired:
             self.draft_panel.hide()
 
+    def _bench_layout(self, target, focused, now):
+        """Only a measured row is final. Never cache an unavailable grab as success."""
+        from draft_bench_geometry import bench_slots, footer_boxes
+        l,t,r,b = target[1]
+        w,h = r-l,b-t
+        viewport = (target[0],w,h)
+        cached = self.draft_slot_layout
+        if not cached or cached[0] != viewport:
+            cached = (viewport,bench_slots(w,h),0,0.)
+        _,frames,attempt,due = cached
+        if attempt == -1:
+            return frames
+        if not focused:
+            # Do not sample other windows. Regaining focus gives a failed
+            # calibration another chance, including after a resize in back.
+            self.draft_slot_layout = (viewport,frames,0,0.)
+            return frames
+        if now >= due and HEAVY_WORK.allow():
+            try:
+                shot = self.choice_capture().grab(
+                    {'left':l,'top':t,'width':w,'height':max(1,round(h*.10))})
+                measured = bench_slots(w,h,_capture_rgb(shot),measured_only=True)
+            except (OSError, ValueError, RuntimeError, MemoryError, mss.exception.ScreenShotError):
+                measured = ()
+                if getattr(self, '_choice_capture', None) is not None:
+                    try:
+                        self.release_capture()
+                    except (OSError, RuntimeError, mss.exception.ScreenShotError):
+                        pass  # Stale display handle was detached before close.
+            if measured and footer_boxes(measured,h):
+                self.draft_slot_layout = (viewport,measured,-1,0.)
+                return measured
+            # Never draw the estimate over a measured timer collision.
+            if measured:
+                frames = ()
+            delays = (.18,.55,1.20)
+            due = now+delays[attempt] if attempt < len(delays) else float('inf')
+            cached = (viewport,frames,attempt+1,due)
+        self.draft_slot_layout = cached
+        return frames
+
     def refresh_draft(self, *, force=False):
         from draft_attached import bench_can_attach, bench_leader, render_bench, render_rail
-        from draft_bench_geometry import bench_slots
 
         p = self.panel
         ev = self.draft_event
@@ -741,13 +916,25 @@ class Shower:
         now = time.monotonic()
         focused = self.frame_target is _UNBOUND or target[0] == foreground()
         draft = ev.get('draft') or {}
+        l,t,r,b = target[1]
+        width,height = r-l,b-t
+        candidates = draft.get('bench') or ()
+
+        def note_bench(status):
+            state = (width, height, len(candidates), status)
+            if state != getattr(self, '_bench_diagnostic', None):
+                self._bench_diagnostic = state
+                log(f'draft-bench size={width}x{height} count={len(candidates)} status={status}')
+
         if draft.get('initialSelectionPending'):
+            note_bench('initial')
             if p.desired:
                 p.hide()
             self.hide_draft_right()
             self.refresh_initial_draft(p, target, draft, now, focused)
             return
         if not draft.get('selfChampionId'):
+            note_bench('pending')
             self.hide_draft()
             return
         initial_cards = getattr(self, 'draft_initial', None)
@@ -757,9 +944,7 @@ class Shower:
             initial_cards.reset()
         rank_enabled = self.settings.draft_rank_enabled
         frame_width = self.settings.draft_rank_frame_width if self.settings.draft_rank_frame else 0
-        bench = tuple(draft.get('bench') or ()) if rank_enabled or frame_width else ()
-        l,t,r,b = target[1]
-        width,height = r-l,b-t
+        bench = tuple(candidates) if rank_enabled or frame_width else ()
         p.target_rect = target[1]
         scale = self.content_scale('draft',ev)
         rail_width = round(360*scale)
@@ -768,24 +953,8 @@ class Shower:
                      and p.mon['top'] <= t and b <= p.mon['top']+p.mon['height']
                      and r <= p.mon['left']+p.mon['width'])
         self.refresh_draft_right(target,draft)
-        # Only calibrate the chrome when the viewport changes. The session
-        # supplies the ordered hero IDs whether their tiles are dimmed or not.
-        viewport = (target[0], width, height)
-        cached = self.draft_slot_layout
-        if bench and (not cached or cached[0] != viewport or (focused and not cached[2])):
-            frames = bench_slots(width,height)
-            if focused and frames and HEAVY_WORK.allow():
-                try:
-                    shot = self.choice_capture().grab(
-                        {'left':l,'top':t,'width':width,'height':max(1,round(height*.10))})
-                    strip = _capture_rgb(shot)
-                    measured = bench_slots(width,height,strip)
-                    if measured and bench_can_attach(measured,height):
-                        frames = measured
-                except (OSError,ValueError,RuntimeError):
-                    pass
-            cached = self.draft_slot_layout = (viewport,frames,focused)
-        frames = cached[1][:len(bench)] if bench else ()
+        # Hero order comes from the session, never from brightness or OCR.
+        frames = self._bench_layout(target,focused,now)[:len(bench)] if bench else ()
         self.draft_frames = frames if len(frames) == len(bench) and bench_can_attach(frames,height) else None
         attached = bool(self.draft_frames)
         # A disabled corner rank must not reappear in the rail on narrow clients.
@@ -805,6 +974,7 @@ class Shower:
             self.paint_panel(p,image,controls)
             self.draft_layout = layout
         if not attached:
+            note_bench('none' if not candidates else 'disabled' if not bench else 'unsafe')
             if self.draft_panel and self.draft_panel.desired:
                 self.draft_panel.hide()
             self.draft_painted = None
@@ -822,11 +992,15 @@ class Shower:
             if not self.draft_art or self.draft_art[0] != key:
                 self.draft_art = (key, *render_bench(bench,self.draft_frames,leader,height,
                                                      rank_enabled=rank_enabled,frame_width=frame_width))
+                self._bench_has_pixels = self.draft_art[1].getbbox() is not None
             panel.initial_card_image = None
             _, image, anchor = self.draft_art
             panel.inline_anchor = anchor
-            if panel.show_decoration(image):
-                self.draft_painted = key
+            self.draft_painted = key if panel.show_decoration(image) else None
+        if not self._bench_has_pixels:
+            note_bench('nodata')
+        else:
+            note_bench('ok' if self.draft_painted and self.draft_panel.visible else 'hidden')
 
     def show_loading(self, ev):
         """Attach historical readings to confirmed loading cards."""
@@ -1031,7 +1205,7 @@ class Shower:
             job = self._exit_worker.submit(probe_choice_exit, target, frames, lane, cancelled)
             self._exit_job = (job, cancelled, layout, self.visit, target, now)
 
-    def tick_choice_visibility(self):
+    def tick_choice_visibility(self, focused=True):
         panel = self.panel
         layout = self.choice_probe
         visit = self.visit
@@ -1044,7 +1218,7 @@ class Shower:
             if old_layout is layout and old_visit == visit and old_target == target:
                 result = future.result()
                 if result is not None:
-                    present, lane, elapsed = result
+                    present, lane, elapsed = result[:3]
                     METRICS.record('card_visible_probe',elapsed)
                     self.choice_probe_misses = 0 if present else self.choice_probe_misses + 1
                     if present:
@@ -1054,6 +1228,11 @@ class Shower:
                         if inspect_lane and lane != self.choice_detail_lane:
                             self.choice_detail_lane = lane
                             self.choice_redraw = True
+                        if (len(result) > 3 and result[3] and focused and not lane
+                                and not self.choice_redraw and layout.get('_footerRechecks')):
+                            layout['_footerRechecks'] -= 1
+                            self.choice_redraw = True
+                            METRICS.count('footer_clear_recheck')
                     elif self.choice_probe_misses >= PAGE_CLOSE_PROBES and not self.choice_suspended:
                         self.suspend_choice_panels()
                         log('连续确认原生选卡框消失，候选数据已隐藏')
@@ -1065,15 +1244,20 @@ class Shower:
             self._choice_probe_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='choice-probe')
         inspect_lane = bool(self.choice_layout_key)
         occlusions, tails = choice_visibility_occlusions()
+        witness = None
+        if (focused and inspect_lane and not self.choice_suspended and not self.choice_redraw
+                and not self.choice_detail_lane and layout.get('_footerRechecks')):
+            from choice_layout import next_footer_witness
+            witness = next_footer_witness(layout)
         future = self._choice_probe_worker.submit(probe_choice_visibility, target[1],
-            tuple(layout['frames']), occlusions, inspect_lane, tails)
+            tuple(layout['frames']), occlusions, inspect_lane, tails, witness)
         self._pending_choice_probe = (future, layout, visit, target, inspect_lane)
 
     def tick(self, focused=True):
         METRICS.flush()
         if self.panel is not None:
             if HEAVY_WORK.allow() and self.mode=='pick' and self.choice_probe:
-                self.tick_choice_visibility()
+                self.tick_choice_visibility(focused)
             self.panel.tick(allow_background=not focused)
             if focused or (self.mode in ('draft','strategy') and self.panel.target_kind == 'client'):
                 self.consume_actions(self.panel)
@@ -1117,16 +1301,15 @@ def demo_event(hero_id):
 def last_event(advice=ADVICE):
     ev = None
     try:
-        with open(advice, encoding='utf-8') as f:
+        with open(advice, 'rb') as f:
             for line in f:
-                line = line.strip()
-                if not line:
-                    continue
+                if not line.endswith(b'\n'):
+                    break
                 try:
                     e = json.loads(line)
-                except ValueError:
+                except (ValueError, UnicodeError, RecursionError):
                     continue
-                if e.get('winrate'):
+                if isinstance(e, dict) and e.get('winrate'):
                     ev = e
     except OSError:
         pass
@@ -1134,22 +1317,10 @@ def last_event(advice=ADVICE):
 
 
 def tail_event(advice=ADVICE):
-    """文件里最后一条事件 (用来判断「现在是不是正开着一个选卡界面」)。"""
-    last = None
-    line = ''
-    try:
-        with open(advice, encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    last = json.loads(line)
-                except ValueError:
-                    continue
-    except OSError:
-        return None
-    return last
+    """Latest committed state, or no authority while the tail is uncertain."""
+    tail = advice if isinstance(advice, JsonTail) else JsonTail(advice)
+    rows = tail.snapshot(latest=True)
+    return rows[-1] if rows else None
 
 
 def start_offset():
@@ -1161,18 +1332,217 @@ def start_offset():
 
 
 def recent_records(path):
-    try:
-        with open(path, 'rb') as stream:
-            stream.seek(max(0, os.path.getsize(path) - 262144))
-            for line in stream:
-                try:
-                    item = json.loads(line)
-                except (ValueError, UnicodeError):
-                    continue
-                if isinstance(item, dict):
-                    yield item
-    except OSError:
+    tail = path if isinstance(path, JsonTail) else JsonTail(path)
+    yield from tail.snapshot()
+
+
+def _resume_overlay(policy, state_tail, detector_tail, advice_tail):
+    """Resume only the current mode and an observed, still-open hand."""
+    state = tail_event(state_tail)
+    now = time.time()
+    if not policy.confirmed_kiwi(state, now):
         return
+    policy.update_state(state, state['wall'])
+    if state['state'] not in ('in_game', 'death'):
+        return
+    latest = None
+    for record in recent_records(detector_tail):
+        kind = record.get('event')
+        if kind == 'game_end':
+            latest = None
+            stamp = record.get('t')
+            if type(stamp) in (int, float) and stamp >= policy.state_at:
+                policy.update_state({}, now)
+                return
+        elif kind == 'game_ready' or record.get('gameMode') not in (None, 'KIWI'):
+            latest = None
+        elif kind == 'choice_observation':
+            latest = record
+    if not latest or latest.get('gameMode') != 'KIWI' or latest.get('state') != 'OPEN':
+        return
+    if state.get('liveSession') is not None and state['liveSession'] != latest.get('liveSession'):
+        return
+    stamp, slots = latest.get('t'), latest.get('visible_slots')
+    now = time.time()
+    if (type(stamp) not in (int, float) or not now-policy.OBSERVATION_TTL <= stamp <= now+.001
+            or not isinstance(slots, list) or len(slots) not in (3, 4)
+            or any(not isinstance(s, list) or len(s) > 1 or (s and not isinstance(s[0], str)) for s in slots)):
+        return
+    policy.observe_choice(latest)
+    if policy.offer_id:
+        for event in recent_records(advice_tail):
+            if (event.get('event') == 'game_end' and type(event.get('ts')) in (int, float)
+                    and event['ts'] >= max(stamp, policy.state_at)):
+                policy.clear_choice(now)
+                policy.update_state({}, now)
+                return
+            captured = event.get('capturedAt')
+            # Identity can arrive a tick late. Retain matching advice while
+            # the normal render-time hero and per-slot checks keep it hidden.
+            if ((state.get('heroId') is None or event.get('heroId') == state['heroId'])
+                    and type(captured) in (int, float) and 0 <= captured <= stamp):
+                policy.advice(event, now)
+
+
+def _manual_report(book, tab, baseline, was_pinned):
+    """Only called after the game and the input owner passed the second check."""
+    signal = _manual_hold
+    signal.frames += 1
+    if signal.report and signal.frames % 400 == 0:
+        signal.report(f'玩法键 前台采样={signal.frames} 窗口按下={signal.raw_presses} '
+                      f'轮询命中采样={signal.poll_hits} 累计按下={signal.presses}')
+    if not signal.report or not (signal.observed or signal.makes or signal.breaks):
+        return
+    if not book.key_down:
+        reason = '采样前已松开' if signal.makes else '已松开'
+    elif book.previous.intersection((0x11, 0x12, 0x5B, 0x5C, 0x1B)) and not book.held:
+        reason = '组合或取消'
+    elif baseline:
+        reason = '前台或对局切换，等待松开'
+    elif tab:
+        reason = '计分板优先'
+    elif book.pinned:
+        reason = '圆标已固定'
+    elif was_pinned:
+        reason = '关闭固定面板'
+    elif book.held:
+        reason = '请求显示'
+    elif book.deferred:
+        reason = '等待确认'
+    else:
+        reason = '等待重新按下'
+    if signal.makes or signal.breaks or (reason != signal.decision and reason == '请求显示'):
+        channel = ('延续', '窗口', '轮询', '双路', '独立组件', '窗口与组件', '轮询与组件', '多路')[signal.channels]
+        edges = ",".join(("按" if down else "松") + _input_clock(ms)
+                         for ms, down in signal.edge_times)
+        timing = (" 收到=" + edges) if edges else ""
+        signal.report(f'玩法键 累计按下={signal.presses} 按下={signal.makes} 松开={signal.breaks} '
+                      f'来源={channel} 处理={reason} 访问={book.visit}{timing}')
+        signal.decision = reason
+    signal.edge_times.clear()
+    signal.makes = signal.breaks = signal.channels = 0
+
+
+def _manual_input(guide, window, receiver, game, key_state, tab, entry, *, tab_switch, rearm):
+    """Resolve the foreground owner after the HUD and badge have pumped messages."""
+    bound = _manual_hold.sync(receiver, game)
+    if foreground() != game:
+        return None
+    # A failed registration can still use polling. A recycled HWND cannot.
+    # Reuse sync's checked PID on the normal path, never enumerate processes.
+    pid = _manual_hold.pid if bound else _window_pid(game)
+    if not pid or pid != window.pid:
+        window.clear()
+        return None
+    def book_value(value, raw_up=False):
+        session = _manual_hold.session
+        if session.words is not None and foreground() == game and _window_pid(game) == pid:
+            was_held = session.live and session.last_down
+            down, changed = session.sample(pid, game)
+            if raw_up:
+                # The break is newer than the component sample. A held report
+                # with that same press number must not re-open the book.
+                if down:
+                    session.block_sequence = session.sequence
+                    session.last_down = False
+                _manual_hold.observe(False, 1)
+                return 0
+            if _manual_hold.down and not _manual_hold.raw_book_key:
+                # Physical scan 0x29 may be mapped to a different virtual key.
+                return value
+            if down is not None:
+                # A second input source may merely confirm the hold already
+                # handled by the window. Only consume an otherwise unseen
+                # release/make pair from a continuously live reader.
+                if changed and down and was_held and book.key_down and not (value & 0x8000):
+                    book.previous.discard(BOOK_KEY)
+                    book.held = book.deferred = False
+                    _manual_hold.observe(False, 4)
+                _manual_hold.observe(down, 4)
+                return 0x8000 if down else 0
+        _manual_hold.observe(bool(value & 0x8000), 2)
+        return value
+    if bound:
+        def key_state(key):
+            # Draining WM_INPUT can revoke the owner mid-sample. The remaining
+            # modifier checks must not silently switch to background polling.
+            value = _manual_hold.key_state(key) if _manual_hold.game == game else 0
+            raw_up = False
+            if key == BOOK_KEY and _manual_hold.game == game and _manual_hold.released:
+                _manual_hold.released = False
+                if _manual_hold.down:
+                    # Both break and make were drained before this sample.
+                    # Treat the still-held make as fresh, preserving any pin.
+                    book.previous.discard(BOOK_KEY)
+                    book.held = book.deferred = False
+                else:
+                    # A real break wins over a stale high bit on this sample.
+                    # Otherwise the next make can inherit a rejected hold.
+                    value = 0
+                    raw_up = True
+            if key == BOOK_KEY and _manual_hold.game == game:
+                return book_value(value, raw_up)
+            return value
+    else:
+        poll = key_state
+        def key_state(key):
+            value = poll(key)
+            if key == BOOK_KEY:
+                if value & 0x8000:
+                    _manual_hold.poll_hits += 1
+                return book_value(value)
+            return value
+    book = guide.book
+    was_pinned = book.pinned
+    fresh = book.identity is None
+    changed = book.identity is not None and book.identity != guide.identity
+    opened = book.poll(guide, True, key_state, tab, entry, tab_switch=tab_switch)
+    if rearm or changed:
+        # The first foreground sample establishes the baseline. A key that
+        # was already held outside this visit must be released before reuse.
+        book.deferred = False
+    if foreground() != game or (bound and _manual_hold.game != game):
+        return None
+    _manual_report(book, tab, changed or (rearm and fresh), was_pinned)
+    return bound, key_state, opened
+
+
+def _prepare_light_video(lights, policy, settings, target, focused, mode_allowed, level, now):
+    """Do not touch a codec for the lobby, disabled FX, stale state or a hidden game."""
+    if (not lights.decoder_requested and not level and focused and mode_allowed
+            and target and target[2] == 'game' and not policy.suppressed
+            and policy.window != 'OPEN' and settings.choice_effect_mode == 'full'
+            and policy.state.get('state') in ('loading', 'in_game', 'death')
+            and policy.confirmed_kiwi(policy.state, now)):
+        lights.prepare_video()
+
+
+def _manual_wait(guide, game, bound, delay, key_state, held_tab, tab_ready):
+    def active():
+        return foreground() == game and (not bound or _manual_hold.game == game)
+    if bound and guide.book.key_down:
+        read = key_state
+        def key_state(key):
+            value = read(key)
+            # A break+make drained together clears the previous hold even
+            # though the physical key is down again. Wake for that break too;
+            # the next foreground poll must still confirm the new hold.
+            return 0 if key == BOOK_KEY and not guide.book.key_down else value
+    edge = wait_tab_edge(delay, key_state, held_tab, book_down=guide.book.key_down,
+                         check_tab=tab_ready, active=active)
+    # Draining raw input may revoke the owner and return zero mid-read.
+    lost = edge is False or (edge == 'book_released' and not active())
+    if lost:
+        _manual_hold.close()
+        guide.book.poll(guide, False, None, False)
+        guide.hide()
+    elif edge == 'book_released':
+        # The next render tick may see another hold already. Keep the release
+        # so a previous Escape, modifier or focus change cannot swallow it.
+        # Never queue a press or close a book pinned via the badge here.
+        guide.book.previous.discard(BOOK_KEY)
+        guide.book.held = guide.book.deferred = False
+    return lost
 
 
 def main():
@@ -1216,8 +1586,11 @@ def main():
     detector_tail = JsonTail(detector_path)
     from runtime_paths import PROBE
     settings_path = PROBE/'settings.json'
-    guide = PlaybookHUD(log)
+    guide = PlaybookHUD(log, source_log=log)
+    _manual_hold.report = log
     reported_book_visit = 0
+    manual_signal_ready = None
+    manual_rearm = False
     failed_book_visit = 0
     status_badge = GameStatusBadge()
     game_window = ScanWindow(find_game, _window_pid, passive_choice_target)
@@ -1229,31 +1602,12 @@ def main():
     page_index=0
     page_context=None
     last_tab = False
+    pending_tab_since = None
     scoreboard = ScoreboardProbe()
     tab_visit = 0
     state_visit = 0
-    last_state = None
-    now = time.time()
-    state = tail_event(st_mod.STATES)
-    if policy.confirmed_kiwi(state, now):
-        policy.update_state(state, state['wall'])
-        last_state = policy.state.get('state')
-    # A restart may resume only a fresh visual snapshot and statistics for its page.
-    last_observation = None
-    for record in recent_records(detector_path):
-        if record.get('event') == 'game_end':
-            last_observation = None
-            if (policy.state.get('state') in ('in_game','death')
-                    and isinstance(record.get('t'), (int, float)) and record['t'] >= policy.state_at):
-                policy.update_state({}, now)
-        elif record.get('event') == 'choice_observation':
-            last_observation = record
-    if (last_observation and last_observation.get('gameMode') == 'KIWI'
-            and policy.state.get('state') in ('in_game','death')):
-        policy.observe_choice(last_observation)
-        if policy.offer_id and now-policy.window_at <= policy.OBSERVATION_TTL:
-            for event in recent_records(ADVICE):
-                policy.advice(event, now)
+    _resume_overlay(policy, state_tail, detector_tail, advice_tail)
+    last_state = policy.state.get('state')
     last_signature = None
     previously_focused = False
     from choice_layout import LayoutRetry
@@ -1261,6 +1615,7 @@ def main():
     layout_retry=LayoutRetry()
     mode_allowed, next_mode_check = ok, 0
     glow_deadline = None
+    memory_level = 0
 
     def sync_observations():
         for observation in detector_tail.read():
@@ -1299,18 +1654,22 @@ def main():
 
     def withdraw_mode(now):
         nonlocal last_signature, previously_focused, last_tab, page_context, last_state
-        nonlocal scoreboard, draft_window
+        nonlocal scoreboard, draft_window, manual_rearm
         if not policy.state:
             return
         policy.clear_choice(now)
         policy.update_state({}, now)
         sh.hide()  # Includes the secondary draft and loading panels, glow and audio.
+        sh.release_capture()
         sh.draft_choice = None
         game_window.clear()
         draft_window = DraftWindow()
         guide.identity = None
         guide.shop_anchor = guide.probe = guide.shop_tooltip = None
         guide.next_probe = 0
+        if guide.book.identity is not None:
+            manual_rearm = True
+        _manual_hold.close()
         guide.book.poll(guide, False, None, False)
         guide.invalidate_tab()
         guide.hide()
@@ -1349,6 +1708,8 @@ def main():
                     state_visit += 1
                 if last_state == 'champ_select' and sh.mode == 'draft':
                     sh.hide()
+                if state_kind in ('in_game', 'death') and last_state not in ('in_game', 'death'):
+                    sh.release_draft_assets()
                 last_state = state_kind
         return bool(events)
 
@@ -1375,7 +1736,8 @@ def main():
             for event in advice_tail.read():
                 if not live_match or not policy.state:
                     continue
-                if event.get('event') not in ('game_end', 'headliner') and not policy.native_tracking:
+                if (event.get('event') not in ('game_end', 'headliner')
+                        and (not policy.native_tracking or (event.get('offerId') and not policy.matches_hand(event)))):
                     # The advisor may finish between our detector and advice reads.
                     # Never let a late reply create its own unobserved first hand.
                     sync_observations()
@@ -1396,6 +1758,33 @@ def main():
                 time.sleep(.06)
                 continue
             front = foreground_target()
+            # Previously only the paint at the end of a tick was deferred.
+            # The scoreboard, shop and background probes could still allocate
+            # captures, and the previous hand stayed on screen while paused.
+            allowed = HEAVY_WORK.allow()
+            level = 2 if not allowed else int(HEAVY_WORK.trim_idle)
+            if level > memory_level:
+                sh.shed_surfaces(guide, critical=not allowed)
+                METRICS.count('pressure_withdraw' if not allowed else 'pressure_trim')
+                if not allowed:
+                    status_badge.update(None, policy, now, False)
+                    previous_page.sync(False)
+                    next_page.sync(False)
+                    last_signature = glow_deadline = None
+                    previously_focused = last_tab = False
+                    scoreboard = ScoreboardProbe()
+                    layout_retry = LayoutRetry()
+            if allowed and memory_level == 2:
+                METRICS.count('pressure_resume')
+            memory_level = level
+            if not allowed:
+                _manual_hold.close()
+                guide.book.poll(guide, False, None, False)
+                manual_rearm = True
+                METRICS.count('render_deferred_low_commit')
+                pump(.02)
+                time.sleep(.08)
+                continue
             in_match = policy.state.get('state') in ('loading', 'in_game', 'death')
             if policy.state.get('state') == 'champ_select' and now-policy.state_at <= policy.STATE_TTL:
                 target = draft_window.resolve(front, tick_started)
@@ -1416,11 +1805,12 @@ def main():
                 mode_allowed = display_allowed()[0]
                 next_mode_check = now+10
             key_state = ctypes.windll.user32.GetAsyncKeyState if focused else None
-            held_tab = bool(focused and key_state(0x09) & 0x8000)
+            # A client-side Tab press must not suppress the champion-select HUD.
+            held_tab = bool(focused and target[2] == 'game' and key_state(0x09) & 0x8000)
             live_route = (target and target[2] == 'game' and mode_allowed
-                          and policy.state.get('state') in ('in_game', 'death')
-                          and policy.state.get('gameMode') == 'KIWI'
+                          and live_panel_state(policy.state)
                           and now-policy.state_at <= policy.STATE_TTL)
+            _prepare_light_video(sh.choice_glow, policy, settings, target, focused, mode_allowed, level, now)
             check_board = live_route and focused and settings.tab_strip_enabled and not policy.suppressed
             hud_capture = sh.choice_capture
             if (check_board and not held_tab and tick_started >= scoreboard.next_check
@@ -1429,7 +1819,11 @@ def main():
                     and guide.progress.routes):
                 hud_capture = scoreboard.joint_capture(sh.choice_capture, target[1])
             tab_down = scoreboard.poll(target, check_board, held_tab, hud_capture, tick_started)
-            tab_detected = time.monotonic() if tab_down and not last_tab else None
+            # Keep the native Tab suppression while the API recovers. The
+            # first eligible frame must still count as a fresh panel visit.
+            tab_detected = time.monotonic() if live_route and tab_down and not last_tab else None
+            if not live_route or not tab_down or not last_tab:
+                pending_tab_since = tab_detected
             sh.tick_choice_press(target, None if tab_down else key_state, tick_started)
             if not focused or tab_down:
                 policy.recommendation_visit.block_pending_until_new_observation(now)
@@ -1442,9 +1836,33 @@ def main():
             status_badge.update(target, policy, now, mode_allowed, focused=focused,
                                 progress=guide.progress if live_route and not tab_down and not policy.pick else None)
             manual_ready = bool(live_route and focused and guide.progress.routes)
-            book_open = guide.book.poll(
-                guide, manual_ready, key_state, tab_down, status_badge.take_book_click(),
-                tab_switch=settings.tab_strip_enabled and not policy.suppressed)
+            entry = status_badge.take_book_click()
+            if manual_ready:
+                sample = _manual_input(guide, game_window, sh.panel.hwnd, target[0], key_state,
+                                       tab_down, entry, tab_switch=settings.tab_strip_enabled and not policy.suppressed,
+                                       rearm=manual_rearm)
+                if sample is None:
+                    _manual_hold.close()
+                    guide.book.poll(guide, False, None, False)
+                    manual_rearm = True
+                    manual_ready = book_open = False
+                    # An unreadable PID disables the manual for this tick only.
+                    # Don't block the rest of the HUD while the game stays in front.
+                    if foreground() != target[0]:
+                        guide.hide()
+                        time.sleep(.04)
+                        continue
+                else:
+                    bound, key_state, book_open = sample
+                    manual_rearm = False
+                    if bound != manual_signal_ready:
+                        manual_signal_ready = bound
+                        log('玩法手册输入就绪：轮询和窗口事件' if bound else '玩法手册输入：仅轮询')
+            else:
+                if live_match and not focused:
+                    manual_rearm = True
+                _manual_hold.close()
+                book_open = guide.book.poll(guide, False, None, False)
             if hold_detection_gap(target, focused, tab_down or book_open, now):
                 last_signature = None
                 time.sleep(.04)
@@ -1494,12 +1912,13 @@ def main():
                     mode = None
                 elif not any(view_offer['slots']):
                     mode = 'recognizing'
-            if tab_down and not last_tab:
+            if tab_down and not last_tab and live_route:
                 tab_visit+=1
-            last_tab=tab_down
+            last_tab = bool(tab_down and live_route)
             scene=guide_scene(mode, tab_down, policy.state, now-policy.state_at <= policy.STATE_TTL,
                               target[2]=='game', policy.suppressed)
-            if (scene=='pick' and not current_pick) or (scene=='tab' and not settings.tab_strip_enabled):
+            if ((scene=='pick' and not current_pick)
+                    or (scene=='tab' and (not live_route or not settings.tab_strip_enabled))):
                 scene=None
             if book_open:
                 scene = 'book'
@@ -1540,20 +1959,21 @@ def main():
                                   key_state(0x09) & 0x8000 or (not held_tab and scoreboard_visible(sh.choice_capture,target[1])))):
                     sh.mode='playbook-tab'
                     last_signature=None
-                    if scene == 'tab' and tab_detected is not None:
-                        METRICS.record('tab_detected_to_shown', time.monotonic() - tab_detected)
+                    if scene == 'tab' and pending_tab_since is not None:
+                        METRICS.record('tab_detected_to_shown', time.monotonic() - pending_tab_since)
+                        pending_tab_since = None
                         log(f'计分板推荐已显示：英雄={policy.state.get("heroId")} 触发={"Tab" if held_tab else "计分板画面"}')
                     if scene == 'book' and reported_book_visit != visit:
                         reported_book_visit = visit
-                        log(f'玩法手册已显示：英雄={policy.state.get("heroId")} 入口={"圆标" if guide.book.pinned else "按住"}')
+                        log(f'玩法手册已显示：入口={"圆标" if guide.book.pinned else "按住"} 访问={visit}')
                     if manual_ready:
-                        wait_tab_edge(.04, key_state, held_tab, book_down=guide.book.key_down, check_tab=tab_ready)
+                        manual_rearm = _manual_wait(guide, target[0], bound, .04, key_state, held_tab, tab_ready)
                     else:
                         time.sleep(.04)
                     continue
                 if scene == 'book' and failed_book_visit != visit and (guide.book.held or guide.book.pinned):
                     failed_book_visit = visit
-                    log(f'玩法手册未显示：英雄={policy.state.get("heroId")} 前台={foreground()==target[0]} '
+                    log(f'玩法手册未显示：访问={visit} 前台={foreground()==target[0]} '
                         f'面板停用={bool(guide.panel and guide.panel.disabled)}')
                 if scene == 'tab' and tab_detected is not None:
                     log(f'计分板推荐未贴出：英雄={policy.state.get("heroId")} 前台={foreground()==target[0]} '
@@ -1582,11 +2002,16 @@ def main():
                 last_signature = None
                 delay = .04 if current_pick else .12
                 if manual_ready:
-                    if guide.book.deferred and not tab_down:
+                    # One fresh scan after a failed first submission. Never reuse the
+                    # previous frame or repeat the short wait for a broken panel.
+                    if (scene == 'tab' and tab_detected is not None and tab_ready
+                            and not (guide.panel and guide.panel.disabled)):
+                        delay = .010
+                    elif guide.book.deferred and not tab_down:
                         delay = .010
                     elif tab_ready and not current_pick and not tab_down and HEAVY_WORK.allow():
                         guide.prime_tab(p)
-                    wait_tab_edge(delay, key_state, held_tab, book_down=guide.book.key_down, check_tab=tab_ready)
+                    manual_rearm = _manual_wait(guide, target[0], bound, delay, key_state, held_tab, tab_ready)
                 else:
                     time.sleep(delay)
                 continue
@@ -1602,7 +2027,8 @@ def main():
             geometry=(target[1][2]-target[1][0],target[1][3]-target[1][1],sh.last_idx)
             signature = (mode, scene, policy.revision, hero_id, strategy_version, target[0],geometry,page_index,data_revision(),
                          period_revision(resolve()[3].get('patch')), mode == 'pick' and settings.champion_portrait_on_cards)
-            retry_key=(mode,hero_id,json.dumps((view_offer or {}).get('slots') or [],ensure_ascii=False),target[0],geometry)
+            retry_key=(mode,hero_id,json.dumps((view_offer or {}).get('slots') or [],ensure_ascii=False),target[0],geometry,
+                       policy.epoch, (view_offer or {}).get('offerId'), tuple(target[1]))
             frame_retry_due = mode == 'pick' and layout_retry.due(retry_key, time.monotonic())
             if signature != last_signature or (mode == 'pick' and (sh.choice_redraw or frame_retry_due or focus_returned)):
                 if not HEAVY_WORK.allow():
@@ -1626,7 +2052,10 @@ def main():
                                                and event.get('choiceComplete') is True
                                                and policy.recommendation_visit.agrees_with_observation(
                                                    event.get('offerId'), event.get('slots') or ()))
-                        shown = sh.show(event, retry_footer=frame_retry_due, resume_choice_entry=resume_choice_entry)
+                        footer_started = time.monotonic()
+                        shown = sh.show(event, retry_footer=frame_retry_due, resume_choice_entry=resume_choice_entry,
+                                        retry_only=frame_retry_due and signature == last_signature
+                                        and not sh.choice_redraw and not focus_returned)
                 else:
                     event = st_mod.build_strategy_event(policy.state)
                     event['headliner']=policy.headliner
@@ -1642,8 +2071,7 @@ def main():
                     last_signature = signature
                     if mode == 'pick':
                         dismissed = sh.dismissed_views.get('inline') == sh.visit
-                        all_placed = sh.inline_placed and not (sh.choice_probe or {}).get('needsFooterProbe')
-                        layout_retry.record(retry_key, all_placed or dismissed, time.monotonic())
+                        _record_footer(layout_retry, retry_key, sh, dismissed, footer_started)
                     log('显示状态 -> '+mode)
             if scene=='pick' and sh.mode=='pick' and not sh.choice_suspended:
                 frames=(sh.choice_probe or {}).get('frames') or []
@@ -1687,7 +2115,7 @@ def main():
                 choices = glow_recommendations(dict(offer, guideHeld=tuple(guide.progress.held)),
                                                rows, policy.window_slots, guide.followed, style=CLIP_STYLE)
                 if focused and settings.choice_effect_mode == 'full' and policy.choice_evidence_complete:
-                    sh.choice_glow.prewarm(choices)
+                    sh.choice_glow.prewarm(choices, hand=(policy.offer_id, policy.window_slots))
                 selected = choices if offer_visit is not None else ()
                 if offer_visit is not None:
                     visit = (offer_visit, guide.follow_revision)
@@ -1740,6 +2168,8 @@ def main():
                 glow_deadline = None
                 time.sleep((.016 if focused else .08) if target[2]=='client' else .04)
     finally:
+        _manual_hold.close()
+        _manual_hold.session.close()
         status_badge.close()
         guide.close()
         previous_page.close()

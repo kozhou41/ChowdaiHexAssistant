@@ -4,7 +4,7 @@ import ctypes
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from threading import Event
+from threading import Event, Lock, Thread
 
 from choice_audio import QueuedChoiceAudio
 from choice_native_light import (FX, IDLE_FRAMES,
@@ -129,6 +129,10 @@ class ChoiceGlow:
         self.tail_next = None
         self.slot = 0
         self.shared_source = True
+        self.source_slots = ()
+        self.entry_slots = None
+        self.stream_cancel = None
+        self.blend = None
         self.tail_cancel = None
         self.tail_cycle_started = False
         self.key = self.drawn = None
@@ -144,7 +148,16 @@ class ChoiceGlow:
         self.raised = False
         self.upload_retry = False
 
+    def _ensure_worker(self):
+        if self.worker is None:
+            self.worker = ThreadPoolExecutor(max_workers=1,thread_name_prefix='choice-light')
+        return self.worker
+
     def _cancel_square(self):
+        self.blend = None
+        if self.stream_cancel is not None:
+            self.stream_cancel.set()
+            self.stream_cancel = None
         if self.pending:
             self.pending[2].cancel()
             self.pending = None
@@ -194,11 +207,12 @@ class ChoiceGlow:
             self.panel = None
 
     @staticmethod
-    def _present(panel,owner,anchor,image,opacity=255):
+    def _present(panel,owner,anchor,image,opacity=255,*,stream=False):
         panel.mon = owner.mon
         panel.target_hwnd, panel.target_rect, panel.target_kind = owner.target_hwnd, owner.target_rect, 'game'
         panel.inline_anchor = anchor
         panel.decorative_alpha = opacity
+        panel._stream_glow = stream
         return panel.show_decoration(image)
 
     def _show_idle_digit(self, owner, frame, tier, signal, rank, phase, context):
@@ -252,9 +266,7 @@ class ChoiceGlow:
             rw = owner.target_rect[2]-owner.target_rect[0]
             rh = owner.target_rect[3]-owner.target_rect[1]
             bounds = (-x,-y,rw-x,rh-y)
-            if self.worker is None:
-                self.worker = ThreadPoolExecutor(max_workers=1,thread_name_prefix='choice-light')
-            future = self.worker.submit(square.render,w,h,effect,index,protect=style=='square-native',
+            future = self._ensure_worker().submit(square.render,w,h,effect,index,protect=style=='square-native',
                                         bounds=bounds,extend=False,tier=None)
             self.pending = (identity,index,future)
         self.playing = self.pending is not None or entering
@@ -270,8 +282,7 @@ class ChoiceGlow:
                 or (self.drawn and self.drawn[0] != identity)
                 or (not animate and self.buffer and self.buffer[0][1] is not None)):
             self.hide()
-        if self.worker is None:
-            self.worker = ThreadPoolExecutor(max_workers=1,thread_name_prefix='choice-light')
+        self._ensure_worker()
         rw = owner.target_rect[2]-owner.target_rect[0]
         rh = owner.target_rect[3]-owner.target_rect[1]
         bounds = (-x,-y,rw-x,rh-y)
@@ -313,7 +324,7 @@ class ChoiceGlow:
                 self.panel = Panel(owner.mon,log_path=owner.log_path,decorative=True)
             if index != count-1:
                 self.panel.set_choice_tail(False)
-            self.upload_retry = not self._present(self.panel,owner,(x+dx,y+dy),pixels)
+            self.upload_retry = not self._present(self.panel,owner,(x+dx,y+dy),pixels,stream=True)
             if self.upload_retry:
                 return False
             self.buffer.popleft()
@@ -338,9 +349,23 @@ class ChoiceGlow:
         ahead = 2 if w*h > 400000 else 3
         next_index = (self.buffer[-1][1]+1 if self.buffer else
                       previous if self.drawn is None else self.entry_frame+1)
+        if self.stream_cancel is None:
+            self.stream_cancel = Event()
+        peers = self.source_slots
+        if peers and self.entry_slots is not None:
+            peers = tuple(slot for slot in peers if slot in self.entry_slots)
+        # Only the serial slot worker owns this scratch image. A new deal
+        # cannot reuse storage still being written by a cancelled render.
         while len(self.buffer)<ahead and next_index<count:
+            if self.shared_source and square.blending(effect,next_index) and square.blend_storage(w,h):
+                if self.blend is None:
+                    self.blend = square.BlendScratch()
+            else:
+                self.blend = None
             task = self.worker.submit(square.render,w,h,effect,next_index,protect=False,
-                                      bounds=bounds,extend=True,tier=tier,slot=self.slot,shared=self.shared_source)
+                                      bounds=bounds,extend=True,tier=tier,slot=self.slot,
+                                      shared=self.shared_source,peers=peers,
+                                      cancelled=self.stream_cancel, blend=self.blend)
             self.buffer.append((identity,next_index,task))
             next_index += 1
         return self.drawn is not None
@@ -395,7 +420,7 @@ class ChoiceGlow:
         pixels,dx,dy = sample
         if self.panel is None:
             self.panel = Panel(owner.mon,log_path=owner.log_path,decorative=True)
-        if self._present(self.panel,owner,(x+dx,y+dy),pixels):
+        if self._present(self.panel,owner,(x+dx,y+dy),pixels,stream=True):
             self.panel.set_choice_tail(True)
             self.raised = True
             self.drawn = (identity,None)
@@ -475,6 +500,14 @@ class ChoiceGlow:
             self.log('选卡框光启动失败：' + str(error))
 
 
+def _load_video_backend():
+    try:
+        square.cv2.videoio_registry.hasBackend(square.cv2.CAP_FFMPEG)
+    except (AttributeError, OSError, RuntimeError, square.cv2.error):
+        # Older OpenCV builds may expose VideoCapture alone.
+        pass
+
+
 class ChoiceLights:
     def __init__(self, log):
         self.log = log
@@ -493,40 +526,169 @@ class ChoiceLights:
         self.detection_confirmed_at = None
         self.layout_pause_at = None
         self.warmer = None
+        # UI owns the admission state. Only the work list crosses threads.
+        self._warm_lock = Lock()
+        self._warm_pending = {}
+        self._warm_retire = self._warm_trim = None
+        self._warm_busy = self._closed = False
         self.warmed = set()
+        self.warm_hand = None
+        self.retire_cancel = None
+        self.warm_clips = frozenset()
         self.anchor_cached = False
         self.entry_cached = False
         self.trim_at = None
         self.trim_cancel = None
+        self.decoder_requested = False
+
+    def prepare_video(self):
+        """One optional backend load per panel process. No clip, decoder or idle pool."""
+        if self.decoder_requested or self._closed:
+            return
+        self.decoder_requested = True
+        try:
+            # A backend loading a DLL can stall another Windows thread's
+            # start. Do this before cards arrive. Never join on the UI path.
+            Thread(target=_load_video_backend, name='choice-codec', daemon=False).start()
+        except (RuntimeError, OSError):
+            # Optional warmup. Real decode still follows the normal path.
+            pass
 
     def _cancel_trim(self):
         if self.trim_cancel is not None:
             self.trim_cancel.set()
             self.trim_cancel = None
 
-    def _trim_cache(self, anchors=False):
-        self._cancel_trim()
-        if self.warmer is None:
-            self.warmer = ThreadPoolExecutor(max_workers=1,thread_name_prefix='choice-prewarm')
-        self.trim_cancel = Event()
-        self.warmer.submit(square.release_entry_cache,anchors=anchors,cancelled=self.trim_cancel)
-
-    def prewarm(self, choices):
-        """Only warm the style/tier pairs seen in this match, never all variants."""
-        pairs = [(_entry_effect(signal,square.DEFAULT_STYLE),tier,slot) for slot,_,tier,signal in choices]
-        if pairs:
-            self.trim_at = None
-        for pair in pairs:
-            shared = any(other != pair and other[:2] == pair[:2] for other in pairs)
-            self.slots[pair[2]].shared_source = shared
-            if pair in self.warmed:
+    def _drain_warmer(self):
+        # One consumer per panel. Never hold this lock while loading a clip,
+        # touching an anchor or waiting for a render worker's decoder lock.
+        while True:
+            with self._warm_lock:
+                if self._warm_pending:
+                    pair = next(iter(self._warm_pending))
+                    job = square.prewarm, pair, dict(shared=self._warm_pending.pop(pair))
+                elif self._warm_retire is not None:
+                    job, self._warm_retire = self._warm_retire, None
+                elif self._warm_trim is not None:
+                    job, self._warm_trim = self._warm_trim, None
+                    if job[2]['cancelled'].is_set():
+                        continue
+                else:
+                    self._warm_busy = False
+                    return
+            fn, args, kwargs = job
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                # Each optional request used to have its own Future. One bad
+                # movie cannot strand subsequent slots or prevent cleanup.
                 continue
-            self._cancel_trim()
+
+    def _start_warmer(self):
+        with self._warm_lock:
+            if self._warm_busy or self._closed:
+                return
+            self._warm_busy = True
+        try:
             if self.warmer is None:
                 self.warmer = ThreadPoolExecutor(max_workers=1,thread_name_prefix='choice-prewarm')
-            self.warmed.add(pair)
-            self.entry_cached = True
-            self.warmer.submit(square.prewarm,*pair,shared=shared)
+            self.warmer.submit(self._drain_warmer)
+        except (RuntimeError, OSError):
+            if self.warmer is not None:
+                self.warmer.shutdown(wait=False,cancel_futures=True)
+                self.warmer = None
+            self._warm_busy = False
+            self._drop_pending()
+
+    def _drop_pending(self):
+        # The task already running may finish. Unstarted slots must be
+        # eligible for another request even on a same-hand focus recovery.
+        if not self._warm_pending:
+            return
+        with self._warm_lock:
+            self.warmed.difference_update(self._warm_pending)
+            self._warm_pending.clear()
+
+    def _trim_cache(self, anchors=False):
+        self._cancel_trim()
+        self.trim_cancel = Event()
+        with self._warm_lock:
+            # A settled hand keeps its admission markers to avoid warming
+            # the same clips every tick after their intentional retirement.
+            self._warm_pending.clear()
+            self._warm_trim = square.release_entry_cache, (), dict(anchors=anchors,cancelled=self.trim_cancel)
+        self._start_warmer()
+
+    def prewarm(self, choices, *, hand=None):
+        """Only warm the style/tier pairs seen in this match, never all variants."""
+        if self._closed:
+            return
+        pairs = [(_entry_effect(signal,square.DEFAULT_STYLE),tier,slot) for slot,_,tier,signal in choices]
+        if not pairs:
+            self._drop_pending()
+            return
+        if not self.decoder_requested:
+            # Joining a match with an open offer skips preflight. Start the
+            # requested slot workers before the first clip loads its backend.
+            self.decoder_requested = True
+            for _, _, slot in pairs:
+                glow = self.slots[slot]
+                if glow.worker is None:
+                    try:
+                        glow._ensure_worker().submit(bool)
+                    except (RuntimeError, OSError):
+                        glow.close()
+        self.trim_at = None
+        # Once the movies were trimmed, a new hand needs a fresh warmup.
+        # Keep settled cards from requesting the same movies on every tick.
+        if hand is None:
+            hand = tuple(choices)
+        if not self.entry_cached and self.warm_hand != hand:
+            self.warmed.clear()
+        self.warm_hand = hand
+        # A reroll can replace the movie before the previous one finishes.
+        # Retire only discontinued clip/tier pairs on the prewarm worker.
+        current = frozenset(p[:2] for p in pairs)
+        retire = False
+        if current != self.warm_clips:
+            retire = bool(self.warm_clips - current) or self.retire_cancel is not None
+            if self.retire_cancel:
+                self.retire_cancel.set()
+            self.warm_clips = current
+        groups = {}
+        for pair in pairs:
+            peers = tuple(other[2] for other in pairs if other[:2] == pair[:2])
+            shared = len(peers)>1
+            self.slots[pair[2]].shared_source = shared
+            self.slots[pair[2]].source_slots = peers if shared else ()
+            groups[pair] = shared
+        if not retire and self.warmed == groups.keys():
+            return
+        if retire:
+            # Invalidate obsolete jobs before the worker retires their decoder.
+            for glow in self.slots:
+                if glow.stream_cancel is not None and glow.key:
+                    _, _, old_tier, old_signal = glow.key[2]
+                    if (_entry_effect(old_signal, square.DEFAULT_STYLE), old_tier) not in current:
+                        glow._cancel_square()
+            self.retire_cancel = Event()
+        # Replace pending work, including changed peer counts, rather than
+        # appending stale decodes or cancelled Futures to an unbounded queue.
+        with self._warm_lock:
+            self._warm_pending = {pair:shared for pair,shared in groups.items()
+                                  if pair not in self.warmed or pair in self._warm_pending}
+            self.warmed = set(groups)
+            pending = bool(self._warm_pending)
+            if pending:
+                # Publish new work only after invalidating the previous
+                # visit's trim, even when the consumer is already running.
+                self._cancel_trim()
+                self._warm_trim = None
+                self.entry_cached = True
+            if retire:
+                self._warm_retire = square.retire_replaced, (current,self.retire_cancel), {}
+        if pending or retire:
+            self._start_warmer()
 
     def wait_first(self, timeout):
         """Wake the UI as soon as one initial frame is ready, at most one tick."""
@@ -548,16 +710,22 @@ class ChoiceLights:
 
     def show(self, owner, layout, choices, visit, rows, interactive, style='tier-motion', sound=True,
              *, allow_entry=True, effect_mode='full', volume=100):
+        if self._closed:
+            return
         active = {item[0]:item for item in choices}
         now = time.monotonic()
         fixed = style == square.DEFAULT_STYLE
-        if fixed and choices:
+        if not interactive or not active or effect_mode != 'full':
+            self._drop_pending()
+        if fixed and interactive and choices and effect_mode != 'off':
             self.trim_at = None
             # Static-only visits load native anchors but never call prewarm.
             # Give them the same short recovery window and one idle trim.
-            if interactive and effect_mode != 'off' and not self.warmed:
+            if not self.warmed:
                 self._cancel_trim()
                 self.anchor_cached = True
+        elif fixed:
+            self._defer_idle_trim()
         instant = effect_mode in ('static', 'off')
         sound = sound and volume > 0
         if volume != self.volume:
@@ -644,10 +812,16 @@ class ChoiceLights:
             self.audio.stop()
         else:
             self.audio.collect()
+        entry_slots = None
         if fixed and self.entry_items:
             # A new visit may reach a render worker before its prewarm job.
             # Cancel any previous visit's trim before handing out new work.
             self._cancel_trim()
+            # Restored recommendations can be rim-only. They never consume
+            # the opening plate. Snapshot its actual readers before any slot
+            # advances and keep prewarm's full group intact for the next deal.
+            if len(self.entry_items) < len(active):
+                entry_slots = frozenset(item[0] for item in self.entry_items)
         for i, glow in enumerate(self.slots):
             item = active.get(i)
             if not item:
@@ -656,6 +830,7 @@ class ChoiceLights:
             row = rows[i]
             rank = (row['rank'],row['total']) if row.get('ranked') and (not fixed or row.get('measured')) else None
             can_enter = not fixed or item in self.entry_items
+            glow.entry_slots = entry_slots
             if effect_mode == 'off':
                 glow.hide()
                 entering = False
@@ -709,6 +884,7 @@ class ChoiceLights:
 
     def keep_during_layout(self):
         """Hide overlays for an internal same-hand re-layout without consuming entry."""
+        self._drop_pending()
         self._clear_detection_pause()
         if self.entry_items and self.layout_pause_at is None:
             self.layout_pause_at = time.monotonic()
@@ -736,6 +912,7 @@ class ChoiceLights:
         self._finish_layout_pause(now)
         evidence = now if evidence_at is None else min(now,evidence_at)
         if self.detection_pause_at is None:
+            self._drop_pending()
             self.detection_pause_at = now
             self.detection_gap_at = evidence
             if not was_paused:
@@ -763,29 +940,49 @@ class ChoiceLights:
         self.detection_confirmed_at = now
 
     def hide(self):
+        self._drop_pending()
         self.audio.stop()
         self.layout_pause_at = None
         self._clear_detection_pause()
         self.entry_items.clear()
         for glow in self.slots: glow.hide()
-        if (self.warmed or self.anchor_cached) and self.trim_at is None:
+        self._defer_idle_trim()
+
+    def _defer_idle_trim(self):
+        if (self.warmed or self.anchor_cached or self.entry_cached) and self.trim_at is None:
             self.trim_at = time.monotonic() + .35
 
     def trim_idle(self, now):
         """Allow short recoveries, then retire once even if the game lost focus."""
         if self.trim_at is not None and now >= self.trim_at:
+            if self.retire_cancel:
+                self.retire_cancel.set()
+                self.retire_cancel = None
+            self.warm_clips = frozenset()
             self._trim_cache(anchors=True)
             self.warmed.clear()
+            self.warm_hand = None
             self.anchor_cached = False
             self.entry_cached = False
             self.trim_at = None
 
     def close(self):
+        self._closed = True
+        self._cancel_trim()
+        with self._warm_lock:
+            self._warm_busy = False
+            self._warm_pending.clear()
+            self._warm_retire = self._warm_trim = None
         self.audio.close()
-        self.anchor_cached = False
+        self.anchor_cached = self.entry_cached = False
+        if self.retire_cancel:
+            self.retire_cancel.set()
+            self.retire_cancel = None
         if self.warmer is not None:
             self.warmer.shutdown(wait=False,cancel_futures=True)
             self.warmer = None
-            self.warmed.clear()
-            self.trim_at = None
+        self.warmed.clear()
+        self.warm_hand = None
+        self.warm_clips = frozenset()
+        self.trim_at = None
         for glow in self.slots: glow.close()
