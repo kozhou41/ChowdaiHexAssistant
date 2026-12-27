@@ -6,7 +6,13 @@
 
 **[下载 Windows 版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [使用说明](docs/guide.md) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-**从 0.1.94 升级**　看到「下载新版 0.2.27」后，点击进入 GitHub，在 Assets 中下载新版 EXE。先保存正在编辑的内容，直接打开新版即可，无需手动退出或卸载旧版。同一 Windows 账户下已保存的设置、自建套路和启动联动选择会沿用。
+**从 0.1.94 升级**　看到「下载新版 0.2.28」后，点击进入 GitHub，在 Assets 中下载新版 EXE。先保存正在编辑的内容，直接打开新版即可，无需手动退出或卸载旧版。同一 Windows 账户下已保存的设置、自建套路和启动联动选择会沿用。
+
+### 0.2.28 程序更新和启动联动
+
+- 手动打开或随联盟启动时，助手会检查新版本。遇到临时网络故障会重试。左下角可看进度和失败原因，下载并校验成功后自动重启助手。
+- 修复更新后首页一直显示「正在核对客户端和启动项」的问题。已关闭的启动联动会保持关闭。
+- **还在使用 0.2.26 或 0.2.27？** 旧版下载失败时，直接从 [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) 下载并打开新版 EXE 即可。无需先卸载。新版沿用保存的设置和自建套路，自动清理能核验的旧安装。下载目录里的副本可能保留。
 
 ### 0.2.27 选人时，队友信息放在哪？
 
@@ -21,7 +27,7 @@
 - **选人和对局**　改进候选英雄对位与接口恢复。商店、Tab 和玩法手册共用英雄及装备信息。波浪键保留按住显示、松开收起的用法，增加键盘事件检测。
 - **显示**　改进游戏光标跟随和跨屏缩放。计分板遮住卡名时暂停读字，收起后再核对。卡底按每张牌的空间避让，优先保留原尺寸。
 
-**仍在跟进**　初选卡位对齐有时需要等待，连续换牌时可能出现内存峰值。程序内升级已做本地模拟，后续正式版间的自动升级有待线上验证。
+**仍在跟进**　初选卡位对齐有时需要等待，连续换牌时可能出现内存峰值。部分玩家反馈的加载重连和 ACE 报错仍在调查。
 
 ### 胜率数据
 
@@ -29,7 +35,7 @@
 
 [数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-在下载页的 **Assets** 里下载带版本号的 **.exe**，双击运行。也可以[直接下载 0.2.27](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.27/HextechAssistant-0.2.27.exe)。**Code → Download ZIP** 和 **Source code** 是源码包，里面没有可运行的 EXE。
+在下载页的 **Assets** 里下载带版本号的 **.exe**，双击运行。也可以[直接下载 0.2.28](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.28/HextechAssistant-0.2.28.exe)。**Code → Download ZIP** 和 **Source code** 是源码包，里面没有可运行的 EXE。
 
 首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。启动时 Windows 可能请求管理员授权，供助手读取客户端信息和检测游戏内的 `~` 键。可在「运行状态」查看实际权限。[启动报错、更新失败或掉帧怎么排查](docs/guide.md#更新与排查)
 

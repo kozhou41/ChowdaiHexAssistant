@@ -11,14 +11,16 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-// Checks are read-only. Only an explicit update stages a release.
+// Inspect does no installation. A managed desktop can stage an offer once it is safe to restart.
 internal static class AssistantUpdate {
     const string Repository = "yuejianli-z/Hextech-ARAM-Cheat-Sheet";
     const string RawManifest = "https://raw.githubusercontent.com/" + Repository + "/main/assistant-latest.json";
+    // Same official file and revision. A different Raw path can recover a stale edge error.
+    const string RawBranchManifest = "https://raw.githubusercontent.com/" + Repository + "/refs/heads/main/assistant-latest.json";
     const string ApiManifest = "https://api.github.com/repos/" + Repository + "/contents/assistant-latest.json?ref=main";
     static long apiRetryTicks;
     sealed class ApiCooldown : Exception { }
-    static bool IsLimited(HttpWebResponse response) {
+    internal static bool IsLimited(HttpWebResponse response) {
         return (int)response.StatusCode == 429 || (response.StatusCode == HttpStatusCode.Forbidden &&
             (response.Headers["X-RateLimit-Remaining"] == "0" || !String.IsNullOrEmpty(response.Headers["Retry-After"])));
     }
@@ -122,10 +124,24 @@ internal static class AssistantUpdate {
     static Version RequestVersion(Uri address) {
         return RequestManifest(address,CancellationToken.None).Number;
     }
+    // No proxy credentials, signed URLs, header contents or response bodies in the log.
+    sealed class ManifestTrace {
+        internal readonly Stopwatch Clock = Stopwatch.StartNew();
+        internal volatile string Stage = "queued", Route = "unknown";
+        internal volatile int Headers = -1, Routed = -1, Remaining = -1;
+        internal string Details(Uri endpoint) {
+            return " {stage=" + Stage + ",path=" + (endpoint.AbsoluteUri == RawBranchManifest ? "branch" :
+                endpoint.AbsoluteUri == RawManifest ? "main" : endpoint.AbsoluteUri == ApiManifest ? "contents" : "custom") +
+                ",proxy=" + Route + ",routeMs=" + Routed + ",headers=" + Headers +
+                (Remaining < 0 ? "" : ",quota=" + Remaining) + "}";
+        }
+    }
     static Published RequestManifest(Uri address, CancellationToken cancel) {
+        return ReadEndpoint(address,cancel,5000,new ManifestTrace());
+    }
+    static Published ReadEndpoint(Uri address, CancellationToken cancel, int timeout, ManifestTrace trace) {
         cancel.ThrowIfCancellationRequested();
         var request = (HttpWebRequest)WebRequest.Create(address);
-        const int timeout = 5000;
         request.Timeout = request.ReadWriteTimeout = timeout;
         request.AllowAutoRedirect = false;
         request.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
@@ -134,10 +150,23 @@ internal static class AssistantUpdate {
         // ReadWriteTimeout only applies to a single read. Slow drips or a blocked
         // proxy lookup must not hold the button or delay the second endpoint.
         var call = Task.Run(delegate {
+            trace.Stage = "proxy";
+            // Use the request's own resolved service point. Do not make a separate PAC lookup.
+            var route = request.ServicePoint.Address;
+            trace.Route = route.Host == request.RequestUri.Host ? "target" :
+                route.IsLoopback ? "local:" + route.Port : "system:" + route.Port;
+            trace.Routed = (int)trace.Clock.ElapsedMilliseconds;
+            trace.Stage = "headers";
             using (var response = (HttpWebResponse)request.GetResponse()) {
+                trace.Headers = (int)trace.Clock.ElapsedMilliseconds;
+                trace.Stage = "body";
                 if (response.StatusCode != HttpStatusCode.OK)
                     throw new InvalidDataException();
-                using (var stream = response.GetResponseStream()) return ReadManifest(stream, response.ContentLength);
+                using (var stream = response.GetResponseStream()) {
+                    var result = ReadManifest(stream, response.ContentLength);
+                    trace.Stage = "validated";
+                    return result;
+                }
             }
         });
         try {
@@ -170,7 +199,7 @@ internal static class AssistantUpdate {
         return RequestBackup(request);
     }
 
-    static Version PublishedVersion() { return ReadPublishedVersion(null); }
+    static Version PublishedVersion() { Published unused; return ReadPublishedVersion(null,out unused); }
 
     static void EnsureTls() {
         // The standalone .NET Framework launcher can inherit only SSL 3 / TLS 1.0.
@@ -198,46 +227,145 @@ internal static class AssistantUpdate {
 
     internal static string StageUpgrade(Version expected, string directory, Action<int> progress, CancellationToken cancel) {
         string digest;
-        return StageUpgrade(expected,directory,progress,cancel,out digest);
+        return StageUpgrade(expected,directory,progress,cancel,out digest,null,null);
     }
     internal static string StageUpgrade(Version expected, string directory, Action<int> progress,
-                                        CancellationToken cancel, out string digest) {
+                                        CancellationToken cancel, out string digest, Result offer = null, Action<string> log = null) {
         digest = null;
         cancel.ThrowIfCancellationRequested();
         if (expected == null || expected.Build < 0 || expected.Revision >= 0)
             throw new InvalidDataException("更新版本无效。");
         EnsureTls();
-        string pinned;
-        try { pinned = UpgradeDigest(expected, uri => RequestManifest(uri,cancel)); }
-        catch (WebException error) { throw new IOException(Failure(error)); }
-        catch (ApiCooldown error) { throw new IOException(Failure(error)); }
-        string path = PackageDownload.Stage(expected,pinned,directory,progress,cancel);
+        string pinned = offer == null ? null : offer.TakePin(expected);
+        if (pinned == null) {
+            try {
+                pinned = UpgradeDigest(expected, uri => Recheck(uri,cancel,log));
+            }
+            catch (WebException error) { throw new UpdateFailure(Failure(error)); }
+            catch (ApiCooldown error) { throw new UpdateFailure(Failure(error)); }
+        } else if (log != null) log("update manifest verified in this check");
+        string path = PackageDownload.Stage(expected,pinned,directory,progress,cancel,log);
         digest = pinned;
         return path;
     }
 
-    static Version ReadPublishedVersion(Action<string> record) {
+    internal sealed class UpdateFailure : IOException {
+        internal UpdateFailure(string message) : base(message) {}
+    }
+
+    internal static bool Transient(WebException error) {
+        var response = error.Response as HttpWebResponse;
+        if (response != null) {
+            string after = response.Headers["Retry-After"];
+            if (!String.IsNullOrEmpty(after) && after != "0") return false;
+            int code = (int)response.StatusCode;
+            return code == 408 || code == 500 || code == 502 || code == 503 || code == 504;
+        }
+        switch (error.Status) {
+            case WebExceptionStatus.SendFailure:
+            case WebExceptionStatus.ConnectFailure:
+            case WebExceptionStatus.ConnectionClosed:
+            case WebExceptionStatus.ReceiveFailure:
+            case WebExceptionStatus.KeepAliveFailure:
+            case WebExceptionStatus.Timeout: return true;
+            default: return false;
+        }
+    }
+
+    internal static string ResponseStatus(WebException e) {
+        var http = e.Response as HttpWebResponse;
+        return http == null ? e.Status.ToString() : "HTTP" + (int)http.StatusCode;
+    }
+
+    static Published Attempt(Uri uri, CancellationToken cancel, Action<string> log, bool recheck) {
+        var trace = new ManifestTrace();
+        string status = "OK";
+        try {
+            return ReadEndpoint(uri, cancel, uri.AbsoluteUri == RawBranchManifest ? 10000 : 5000, trace);
+        }
+        catch (WebException e) {
+            status = ResponseStatus(e);
+            var response = e.Response as HttpWebResponse;
+            if (response != null) {
+                trace.Headers = (int)trace.Clock.ElapsedMilliseconds;
+                trace.Stage = "http";
+                int quota;
+                if (int.TryParse(response.Headers["X-RateLimit-Remaining"],out quota)) trace.Remaining = quota;
+            }
+            throw;
+        }
+        catch (Exception e) { status = e.GetType().Name; throw; }
+        finally {
+            if (log != null) {
+                string kind = uri.AbsoluteUri == ApiManifest ? "api" :
+                    uri.AbsoluteUri == RawManifest || uri.AbsoluteUri == RawBranchManifest ? "raw" : "custom";
+                string label = recheck ? "update manifest "+uri.Host+" "+status+" " : kind+"="+status+"/";
+                log(label + trace.Clock.ElapsedMilliseconds + "ms" + trace.Details(uri));
+            }
+        }
+    }
+
+    // A late manual retry needs a new pin. Try Raw's explicit branch before falling back to Contents.
+    static Published Recheck(Uri uri, CancellationToken cancel, Action<string> log) {
+        try { return Attempt(uri,cancel,log,true); }
+        catch (WebException e) {
+            if (uri.AbsoluteUri != RawManifest || !Transient(e)) throw;
+            if (e.Response != null) e.Response.Close();
+        }
+        if (cancel.WaitHandle.WaitOne(1000)) cancel.ThrowIfCancellationRequested();
+        return Attempt(new Uri(RawBranchManifest),cancel,log,true);
+    }
+
+    static Version ReadPublishedVersion(Action<string> record, out Published trusted) {
+        trusted = null;
         using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream("Rune.assistant.update")) {
             if (source == null) return null;
             Uri address;
             using (var reader = new StreamReader(source)) address = new Uri(reader.ReadToEnd());
             EnsureTls();
-            return FetchVersion(address, delegate(Uri endpoint) {
-                var clock = Stopwatch.StartNew();
-                string status = "OK";
-                try { return RequestVersion(endpoint); }
-                catch (WebException error) {
-                    var response = error.Response as HttpWebResponse;
-                    status = response == null ? error.Status.ToString() : "HTTP" + (int)response.StatusCode;
+            Published verified = null;
+            bool retryRaw = false, limited = false;
+            Func<Uri, Version> read = delegate(Uri endpoint) {
+                try {
+                    var manifest = Attempt(endpoint,CancellationToken.None,record,false);
+                    if (address.AbsoluteUri == RawManifest && (endpoint.AbsoluteUri == RawManifest ||
+                        endpoint.AbsoluteUri == ApiManifest || endpoint.AbsoluteUri == RawBranchManifest))
+                        verified = manifest;
+                    return manifest.Number;
+                } catch (WebException e) {
+                    if (endpoint.AbsoluteUri == RawManifest) retryRaw = Transient(e);
+                    throw;
+                } catch (IOException) {
+                    if (endpoint.AbsoluteUri == RawManifest) retryRaw = true;
                     throw;
                 }
-                catch (Exception error) { status = error.GetType().Name; throw; }
-                finally {
-                    if (record != null) record((endpoint.AbsoluteUri == RawManifest ? "raw" :
-                        endpoint.AbsoluteUri == ApiManifest ? "api" : "custom") + "=" + status + "/" +
-                        clock.ElapsedMilliseconds + "ms");
-                }
-            });
+            };
+            try {
+                Version result = FetchVersion(address,read);
+                trusted = verified;
+                return result;
+            }
+            catch (ApiCooldown) { if (!retryRaw) throw; limited = true; }
+            catch (WebException e) {
+                var http = e.Response as HttpWebResponse;
+                limited = http != null && IsLimited(http);
+                if (!retryRaw || (!limited && !Transient(e))) throw;
+                if (http != null) http.Close();
+            }
+            catch (IOException) { if (!retryRaw) throw; }
+            // One bounded retry, never replay a rate-limited Contents request.
+            if (record != null) record("retry=raw delay=1000ms");
+            Thread.Sleep(1000);
+            try {
+                Version result = read(new Uri(RawBranchManifest));
+                trusted = verified;
+                return result;
+            }
+            catch (WebException e) {
+                if (!limited || !Transient(e)) throw;
+                if (e.Response != null) e.Response.Close();
+                throw new ApiCooldown();
+            }
         }
     }
 
@@ -246,6 +374,20 @@ internal static class AssistantUpdate {
         // Set only if the published release is newer than both local copies.
         internal readonly Version Available;
         internal readonly bool Failed;
+        // One offer, one immediate staging attempt. No disk cache or global last-known hash.
+        Published pin;
+        Stopwatch age;
+        internal void Remember(Published manifest) {
+            if (manifest != null && manifest.Number == Available && !String.IsNullOrEmpty(manifest.Digest)) {
+                pin = manifest;
+                age = Stopwatch.StartNew();
+            }
+        }
+        internal string TakePin(Version version) {
+            var value = Interlocked.Exchange(ref pin,null);
+            if (value == null || value.Number != version || age.ElapsedMilliseconds >= 60000) return null;
+            return value.Digest;
+        }
         internal Result(string message, Version available = null, bool failed = false) {
             Message = message;
             Available = available;
@@ -304,7 +446,12 @@ internal static class AssistantUpdate {
         Version linked = null;
         try { linked = LeagueAutoStart.LinkedVersion(); }
         catch (Exception) { /* A missing or inaccessible linkage must not prevent online checks. */ }
-        try { return Compare(current, linked, ReadPublishedVersion(record)); }
+        try {
+            Published trusted;
+            var result = Compare(current, linked, ReadPublishedVersion(record,out trusted));
+            result.Remember(trusted);
+            return result;
+        }
         catch (Exception error) { return Unavailable(current, linked, error); }
     }
 
@@ -319,8 +466,8 @@ internal static partial class PackageDownload {
     const int MaxRedirects = 3;
     const int BufferSize = 65536;
 
-    internal static string Stage(Version expected, string sha256, string directory, Action<int> progress, CancellationToken cancel) {
-        return StageCore(expected, sha256, directory, progress, cancel, Fetch);
+    internal static string Stage(Version expected, string sha256, string directory, Action<int> progress, CancellationToken cancel, Action<string> log = null) {
+        return StageCore(expected, sha256, directory, progress, cancel, Fetch, log);
     }
 
     sealed class Reply : IDisposable {
@@ -426,8 +573,32 @@ internal static partial class PackageDownload {
             throw new InvalidDataException("下载的程序或版本不匹配。");
     }
 
+    // The release endpoint and its allowlisted redirects share a retry budget.
+    // Never log the signed redirect URL. No blind restart after writing any bytes.
+    static Reply OpenWithRetry(Uri uri, CancellationToken token,
+            Func<Uri,CancellationToken,Reply> fetch, ref int remaining, Action<string> log = null) {
+        for (;;) {
+            token.ThrowIfCancellationRequested();
+            var clock = Stopwatch.StartNew();
+            string status = "unknown";
+            try {
+                var reply = fetch(uri,token);
+                status = "HTTP" + reply.Status;
+                return reply;
+            } catch (WebException error) {
+                status = AssistantUpdate.ResponseStatus(error);
+                if (remaining == 0 || !AssistantUpdate.Transient(error)) throw;
+                if (error.Response != null) error.Response.Close();
+            } finally {
+                if (log != null) log("update file " + uri.Host + " " + status + " " + clock.ElapsedMilliseconds + "ms");
+            }
+            int delay = remaining-- == 2 ? 1000 : 2000;
+            if (token.WaitHandle.WaitOne(delay)) token.ThrowIfCancellationRequested();
+        }
+    }
+
     static string StageCore(Version expected, string digest, string directory, Action<int> progress,
-                            CancellationToken cancel, Func<Uri,CancellationToken,Reply> fetch) {
+                            CancellationToken cancel, Func<Uri,CancellationToken,Reply> fetch, Action<string> log = null) {
         cancel.ThrowIfCancellationRequested();
         if (expected == null || expected.Build < 0 || expected.Revision >= 0 ||
             expected.Major > 65535 || expected.Minor > 65535 || expected.Build > 65535 ||
@@ -448,9 +619,10 @@ internal static partial class PackageDownload {
             var token = limit.Token;
             try {
                 if (progress != null) progress(0);
+                int remaining = 2;
                 for (int redirects = 0; ; ++redirects) {
                     token.ThrowIfCancellationRequested();
-                    using (var reply = fetch(uri,token)) {
+                    using (var reply = OpenWithRetry(uri,token,fetch,ref remaining,log)) {
                         int code = reply.Status;
                         if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
                             && redirects < MaxRedirects) {
@@ -477,10 +649,18 @@ internal static partial class PackageDownload {
                 return path;
             } catch (Exception error) {
                 var web = error as WebException;
-                if (web != null && web.Response != null) web.Response.Close();
+                string networkMessage = null;
+                if (web != null) {
+                    var http = web.Response as HttpWebResponse;
+                    if (http != null) {
+                        using (http) networkMessage = AssistantUpdate.IsLimited(http) ? "GitHub 限流，请稍后重试" :
+                            "下载失败，HTTP " + (int)http.StatusCode;
+                    } else if (AssistantUpdate.Transient(web)) networkMessage = "下载连接中断，请重试";
+                    else networkMessage = AssistantUpdate.Failure(web);
+                }
                 cancel.ThrowIfCancellationRequested();
                 if (token.IsCancellationRequested) throw new TimeoutException("更新下载超时。");
-                if (web != null) throw new IOException("更新下载失败，" + web.Status);
+                if (web != null) throw new AssistantUpdate.UpdateFailure(networkMessage);
                 throw;
             } finally {
                 if (created && !verified) {

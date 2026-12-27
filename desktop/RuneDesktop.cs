@@ -339,7 +339,7 @@ internal static partial class Program {
                         if (automatic && client.WaitOne(0)) return 0;
                         if (!UpgradeHandoff.Pending && LeagueAutoStart.IsManagedDesktop)
                             LeagueAutoStart.RegisterUninstall();
-                        Log("desktop launch: " + (automatic ? "league-client pid=" + client.Pid : "manual") + " | " + Root);
+                        Log("desktop launch: " + (automatic ? "league-client pid=" + client.Pid : UpgradeHandoff.Pending ? "upgrade" : RolledBack ? "rollback" : "manual") + " | " + Root);
                         bool backgroundUpgrade=(UpgradeHandoff.Pending || RolledBack) && AssistantWindow.KeepUpgradeHidden();
                         using (var ready = showName == null ? null : CreateShowRequest(showName + ".ready"))
                         using (var window = new AssistantWindow(false, automatic || backgroundUpgrade)) {
@@ -650,10 +650,10 @@ internal sealed partial class AssistantWindow : Form {
         VisibleChanged += delegate { UpdatePerfSubscription(); };
         perfTimer.Tick += delegate { RefreshPerformance(); };
         Shown += async delegate {
-            if (preview || incomingStarted) return;
+            if (preview || (incomingStarted && !Program.RolledBack)) return;
             if (UpgradeHandoff.Pending) {
                 await StartIncoming();
-            } else if (leagueAutoLaunch) await UpdateAutoLaunch(null);
+            } else if (leagueAutoLaunch || (incomingStarted && Program.RolledBack)) CheckLaunchOnShow();
             else {
                 StartupNotification.Notify(this, false, false);
                 if (Program.RolledBack) skin.EndUpgrade("新版未能启动，已恢复原版本");
@@ -777,12 +777,32 @@ internal sealed partial class AssistantWindow : Form {
         ApplyScreen(screen);
         skin.AdminStatus(playbookReader.Status,playbookReader.CanRetry);
         if (running && screen=="ready") UpdateGameState((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
-        if (lastVersion!=null) skin.ShowVersionResult(lastVersion, false);
+        ApplyCommittedLink();
+        if (checkingVersion) skin.BeginVersionCheck();
+        else if (lastVersion!=null) skin.ShowVersionResult(lastVersion, false);
         if (UpgradeHandoff.Pending) { skin.BeginUpgrade(); skin.ShowUpgradeProgress(100); }
         else if (upgradeDownload!=null) { skin.BeginUpgrade(); skin.ShowUpgradeProgress(lastDownloadPercent); }
         RefreshDataView(null,lastDataError);
     }
-    bool incomingStarted;
+    bool incomingStarted, launchCheckDeferred;
+    Tuple<LeagueAutoStart.LinkState,string> committedLink;
+    void ApplyCommittedLink() {
+        // A hidden upgrade can finish before the window exists. Reuse the verified
+        // task and client path once, without a second registration or task write.
+        if (skin==null || committedLink==null) return;
+        var state=committedLink.Item1;
+        autoLaunchEnabled=state.Enabled;
+        skin.AutoLaunchStatus(state.Enabled,committedLink.Item2,state.Repair,state.Text);
+        skin.AutoExitStatus(autoExitEnabled);
+        committedLink=null;
+    }
+    async void CheckLaunchOnShow() {
+        // Shown fires once. If the original desktop stays after a failed download,
+        // resume the skipped check when the download releases its guard.
+        launchCheckDeferred=upgradeDownload!=null;
+        if (!launchCheckDeferred && !closing && !exitRequested && !IsDisposed && skin!=null)
+            await UpdateAutoLaunch(null);
+    }
     internal static bool KeepUpgradeHidden() {
         if (UpgradeHandoff.Pending && UpgradeHandoff.Incoming.RequestedTray()) return true;
         bool client; int pid;
@@ -860,7 +880,8 @@ internal sealed partial class AssistantWindow : Form {
             return;
         }
         pendingRelease=null;
-        var target=lastVersion.Available;
+        var offer=lastVersion;
+        var target=offer.Available;
         lastDownloadPercent=0;
         var cancel=upgradeDownload=new CancellationTokenSource();
         if (skin!=null) skin.BeginUpgrade();
@@ -883,7 +904,7 @@ internal sealed partial class AssistantWindow : Form {
             while (updatingData || !CanRestartForUpgrade()) await Task.Delay(250,cancel.Token);
             cancel.Token.ThrowIfCancellationRequested();
             preparingUpgrade=Task.Run(delegate {
-                return UpgradeHandoff.Prepare(target,((IProgress<int>)progress).Report,cancel.Token);
+                return UpgradeHandoff.Prepare(target,((IProgress<int>)progress).Report,cancel.Token,offer);
             });
             prepared=await preparingUpgrade;
             if (closing || IsDisposed || exitRequested) return;
@@ -898,7 +919,9 @@ internal sealed partial class AssistantWindow : Form {
             Close();
         } catch (Exception error) {
             Program.Log("upgrade failed: "+error.GetType().Name+" "+error.Message);
-            if (!closing && !IsDisposed) ShowUpgradeResult(error is InvalidDataException && error.Message=="本地更新文件校验失败。" ?
+            if (!closing && !IsDisposed) ShowUpgradeResult(error is AssistantUpdate.UpdateFailure ? error.Message :
+                error is TimeoutException ? "更新超时，请重试" :
+                error is InvalidDataException && error.Message=="本地更新文件校验失败。" ?
                 "本地版本文件冲突，请从发布页重新安装" : error is InvalidDataException ?
                 "校验失败，已保留当前版本" : "更新失败，已保留当前版本");
         } finally {
@@ -906,6 +929,7 @@ internal sealed partial class AssistantWindow : Form {
             preparingUpgrade=null;
             upgradeDownload=null;
             cancel.Dispose();
+            if (launchCheckDeferred) CheckLaunchOnShow();
         }
     }
     readonly Stopwatch upgradeTimer=new Stopwatch();
@@ -921,11 +945,12 @@ internal sealed partial class AssistantWindow : Form {
         if (busy || !running || screen!="ready" || stable<2 || !IsHandleCreated) return;
         confirmingUpgrade=true;
         try {
-            await Task.Run(delegate {
+            var verified=await Task.Run(delegate {
                 if (transaction.Cancelled) throw new OperationCanceledException();
-                LeagueAutoStart.CommitUpgrade();
+                return LeagueAutoStart.CommitUpgrade();
             });
             transaction.Accept();
+            committedLink=verified;
             LeagueAutoStart.RegisterUninstall();
             Program.Log("upgrade committed");
         } catch (Exception error) {
@@ -936,10 +961,7 @@ internal sealed partial class AssistantWindow : Form {
         try { playbookReader.Start(); }
         catch (Exception error) { Program.Log("playbook reader: "+error.Message); }
         ReadLinkPreferences();
-        if (skin!=null) {
-            skin.AutoLaunchToggle.IsChecked=autoLaunchEnabled;
-            skin.AutoExitStatus(autoExitEnabled);
-        }
+        ApplyCommittedLink();
         ShowUpgradeResult("已更新到 "+Application.ProductVersion,true);
         TryRetirement();
     }
@@ -973,12 +995,10 @@ internal sealed partial class AssistantWindow : Form {
     async void CheckVersion(bool manual) {
         if (upgradeDownload!=null || UpgradeHandoff.Pending) return;
         if (closing || exitRequested || IsDisposed || (Program.RolledBack && !manual)) return;
-        if (manual) {
-            manualVersionCheck = true;
-            skin.BeginVersionCheck();
-        }
+        if (manual) manualVersionCheck = true;
         if (checkingVersion) return;
         checkingVersion = true;
+        if (skin!=null) skin.BeginVersionCheck();
         var release = (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
             Assembly.GetExecutingAssembly(), typeof(AssemblyInformationalVersionAttribute));
         string label = release == null ? null : release.InformationalVersion;
@@ -1003,7 +1023,11 @@ internal sealed partial class AssistantWindow : Form {
             // request must not swallow an available release or launch it twice.
             pendingRelease = result.Available;
         }
+        // The managed tray launch can finish before the first window exists.
+        if (result.Failed && (lastVersion==null || lastVersion.Available==null)) lastVersion=result;
         if (skin != null) skin.ShowVersionResult(result, manual);
+        if (result.Failed && !manual && !gamePresent && !preview && !closing)
+            StartupNotification.NotifyCheckFailure(this,result.Message,RestoreWindow);
         if (!result.Failed && pendingRelease!=null && LeagueAutoStart.IsManagedDesktop && EditingPlan)
             skin.EndUpgrade("保存或取消套路编辑后自动更新");
     }

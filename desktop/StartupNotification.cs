@@ -30,10 +30,15 @@ internal sealed class StartupNotification : Form {
     internal StartupNotification(bool ending, bool automatic, string logo, Rectangle area, float dpi)
         : this(ending, automatic, logo, area, dpi, null, null) { }
     internal StartupNotification(bool ending, bool automatic, string logo, Rectangle area, float dpi,
-                                 Version available, Action visit) {
+                                 Version available, Action visit, string checkFailure = null) {
         openRelease = visit;
-        if (available != null) {
-            heading = AppName + " " + available + " 已发布";
+        if (checkFailure != null) {
+            heading = AppName + " · 检查更新失败";
+            message = checkFailure;
+            timer.Interval = ReleaseDisplayMs;
+            Cursor = Cursors.Hand;
+        } else if (available != null) {
+            heading = AppName + " · 更新至 " + available;
             message = "正在自动下载，完成后将重启助手";
             timer.Interval = ReleaseDisplayMs;
             Cursor = Cursors.Hand;
@@ -64,7 +69,11 @@ internal sealed class StartupNotification : Form {
         int w = Math.Min(Px(available == null ? 414 : 324), area.Width - Px(24)), h = Px(96);
         Bounds = new Rectangle(area.Right - w - Px(12), area.Bottom - h - Px(12), w, h);
         timer.Tick += delegate { Close(); };
-        Shown += delegate { timer.Start(); };
+        Shown += delegate {
+            timer.Start();
+            Program.Log("notification shown: " + heading + " | " + message);
+        };
+        FormClosed += delegate { Program.Log("notification closed: " + heading + " | " + message); };
         MouseClick += delegate(object sender, MouseEventArgs e) {
             bool visitPage = openRelease != null && e.Button == MouseButtons.Left && !CloseArea.Contains(e.Location);
             Close();
@@ -105,6 +114,9 @@ internal sealed class StartupNotification : Form {
     internal static void Notify(Form host, bool ending, bool automatic) {
         ShowNotice(host, ending, automatic, null, null);
     }
+    internal static void NotifyCheckFailure(Form host, string reason, Action visit) {
+        ShowNotice(host,false,false,null,visit,reason);
+    }
     internal static void NotifyRollback(Form host, Action visit) {
         ShowNotice(host,false,false,null,visit);
     }
@@ -120,13 +132,13 @@ internal sealed class StartupNotification : Form {
     internal static void HideRelease() {
         if (current != null && current.openRelease != null) current.Close();
     }
-    static void ShowNotice(Form host, bool ending, bool automatic, Version available, Action visit) {
+    static void ShowNotice(Form host, bool ending, bool automatic, Version available, Action visit, string checkFailure = null) {
         try {
             if (current != null) current.Close();
             var area = Screen.FromHandle(host.Handle).WorkingArea;
             using (var g = host.CreateGraphics()) {
                 current = new StartupNotification(ending, automatic,
-                    Path.Combine(Program.Bundle, @"resources\desktop\notification-logo.png"), area, g.DpiX, available, visit);
+                    Path.Combine(Program.Bundle, @"resources\desktop\notification-logo.png"), area, g.DpiX, available, visit, checkFailure);
             }
             current.Show();
         } catch (Exception ex) { Program.Log("notification: " + ex.Message); }

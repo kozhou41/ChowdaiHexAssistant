@@ -677,7 +677,7 @@ internal static partial class LeagueAutoStart {
     }
     // The UI and the same four workers must already have delivered two healthy
     // samples. ChangeLink has its own task/listener rollback and runs last.
-    internal static void CommitUpgrade() {
+    internal static Tuple<LinkState,string> CommitUpgrade() {
         string image=ClientImage();
         using (var guard=new Mutex(false,SettingsMutex)) {
             if (!Enter(guard,10000)) throw new IOException("启动设置正在更新。");
@@ -693,12 +693,15 @@ internal static partial class LeagueAutoStart {
                         menu.Apply();
                         desktop.Apply();
                         key.SetValue(VerifiedDesktop,label);
+                        LinkState link;
                         if (ReadLaunchChoice()==LaunchChoice.Disabled) {
                             ForgetDisabledLink(key);
+                            link=new LinkState("已关闭",false);
                         } else {
-                            LinkState link=ChangeLink(null,image);
+                            link=ChangeLink(null,image);
                             if (link.Repair || !link.Enabled) throw new InvalidOperationException(link.Text);
                         }
+                        return Tuple.Create(link,image);
                     } catch (Exception error) {
                         string failures="";
                         RestoreLinkStep(ref failures,"版本",delegate { RestoreValue(key,VerifiedDesktop,before); });
@@ -769,7 +772,7 @@ internal sealed class UpgradeHandoff : IDisposable {
     }
     internal void Abort() { stop.Set(); }
     internal bool Cancelled { get { return stop.WaitOne(0); } }
-    internal static UpgradeHandoff Prepare(Version expected,Action<int> progress,CancellationToken token) {
+    internal static UpgradeHandoff Prepare(Version expected,Action<int> progress,CancellationToken token,AssistantUpdate.Result offer = null) {
         string nonce=Guid.NewGuid().ToString("N");
         string dir=Path.Combine(LeagueAutoStart.UpgradeRoot(expected),".download-"+nonce);
         string file=null;
@@ -777,7 +780,7 @@ internal sealed class UpgradeHandoff : IDisposable {
         try {
             Directory.CreateDirectory(dir);
             string digest;
-            file=AssistantUpdate.StageUpgrade(expected,dir,progress,token,out digest);
+            file=AssistantUpdate.StageUpgrade(expected,dir,progress,token,out digest,offer,Program.Log);
             token.ThrowIfCancellationRequested();
             ManagedRetirement.RecordCurrent();
             token.ThrowIfCancellationRequested();
@@ -1113,6 +1116,10 @@ internal static partial class ManagedRetirement {
             Exe="7484f6ab1671d044c3503916d949acd7c48630b0a8993bdd747fcfbdd6ea0e19",
             Id="905fce86ec7265bf61bf7074e74d3c91d7d6a60b194323892219dd2998310ef2",
             Manifest="b2306abbbd37ab07ef791d9be6ad343cfd63261d3e3e5d17393d78a3b235f6f0" };
+        if (label=="0.2.27") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
+            Exe="c424b3ff9025b18bec67cc6fe91b7c1a3f6dc7e98f8d8291a82fc2cbe5799d7f",
+            Id="28f57a4db37094e142f4dea986e42797c324d32ee78296fd95739c8f2dc82142",
+            Manifest="ec39d722488ff5e2497039273b3644b4aa64b04e364cd5f3f78d339c5bd977c5" };
         if (label=="0.2.26") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
             Exe="8764761567d54ece93c8c266776594336bee418336ae96fd7965407df4c2f160",
             Id="0c8215649ca9ee3e1b3a819abf7728b0f8f35e8a750470f252a72f51021f2484",
@@ -1613,7 +1620,11 @@ internal static partial class ManagedRetirement {
                     Lookup(dir,old);
                     if (Present(Path.Combine(dir,Helper)) || Historical(old)!=null) return true;
                 }
-            } catch { /* unknown or incomplete installation */ }
+            } catch (Exception error) {
+                Version prior;
+                if (Version.TryParse(Path.GetFileName(dir),out prior))
+                    Program.Log("retirement skipped "+prior+" during candidate check: "+error.GetType().Name);
+            }
         }
         return false;
     }

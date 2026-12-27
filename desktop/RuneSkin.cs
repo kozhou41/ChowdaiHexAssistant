@@ -221,13 +221,15 @@ internal sealed partial class LeagueSkin {
                     link.ToolTip = "前往 GitHub 官方发布页";
                     link.Visibility = Visibility.Visible;
                 }
-                UpdateMessage(result.Message);
-            } else UpdateMessage("程序检查失败，可点击重试");
+            }
+            UpdateMessage(result.Message);
+            // Keep the last failure visible until the player checks again.
+            dismissResult.Stop();
             return;
         }
         offeredUpgrade = result.Available;
         DisplayUpgrade();
-        if (manual) UpdateMessage(result.Available == null ? result.Message : "");
+        UpdateMessage(manual && result.Available == null ? result.Message : "");
     }
     void DisplayUpgrade() {
         var link = Button("OpenRelease");

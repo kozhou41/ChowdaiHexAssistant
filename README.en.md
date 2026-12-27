@@ -6,7 +6,13 @@ A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. C
 
 **[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-**Upgrading from 0.1.94?** Click 下载新版 0.2.27 to open GitHub and download the EXE under Assets. Save any pending edits, then run the new file. You can leave the old app open. No separate uninstall is needed. Saved settings, personal builds and launch preferences carry over for the same Windows user.
+**Upgrading from 0.1.94?** Click 下载新版 0.2.28 to open GitHub and download the EXE under Assets. Save any pending edits, then run the new file. You can leave the old app open. No separate uninstall is needed. Saved settings, personal builds and launch preferences carry over for the same Windows user.
+
+### App updates and launch status in 0.2.28
+
+- The app checks for updates when launched manually or with League. It retries temporary connection failures, shows progress or an error in the lower left, and restarts after verifying the update.
+- After an upgrade, the status page shows the result of the launch check. If you turned off automatic launch, it stays off.
+- **Still on 0.2.26 or 0.2.27?** If the old updater fails, download and run the new EXE from [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest). No uninstall is required. Saved settings and personal builds carry over. The app removes verified older installations. Copies in Downloads may remain.
 
 ### Team positions in 0.2.27
 
@@ -21,7 +27,7 @@ The left panel returns when there is room. Select **队友楼层** yourself to k
 - **Champion select and matches.** Improved candidate matching and local connection recovery. Shop, Tab and the playbook share champion and item data. Keyboard events supplement polling for the existing hold-to-view shortcut.
 - **Display.** Improved in-game cursor handling and scaling across monitors. Scoreboard occlusion pauses title recognition. Each Augment footer is positioned independently, keeping its normal size when space permits.
 
-**Known limitations.** Initial candidate matching can take a moment and rerolls may cause memory spikes. App updates have been simulated locally. The automatic upgrade to a future public release still needs live verification.
+**Known limitations.** Initial candidate matching can take a moment and rerolls may cause memory spikes. Loading failures, repeated reconnects and ACE error reports are still under investigation.
 
 ### Statistics
 
@@ -29,7 +35,7 @@ Win rates, Augments and items update separately while the app is idle. The Data 
 
  [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-Under **Assets**, download the versioned **.exe** and double-click it. You can also [download 0.2.27 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.27/HextechAssistant-0.2.27.exe). **Code → Download ZIP** and **Source code** contain source files only.
+Under **Assets**, download the versioned **.exe** and double-click it. You can also [download 0.2.28 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.28/HextechAssistant-0.2.28.exe). **Code → Download ZIP** and **Source code** contain source files only.
 
 The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**. Windows may ask for administrator approval at launch so the app can read client information and detect the `~` key in game. Check 运行状态 (Status) to see the permissions in use. [Troubleshoot launch errors, update checks and frame drops](docs/guide.en.md#updates-and-troubleshooting)
 
