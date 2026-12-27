@@ -104,7 +104,7 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 ## Updates and troubleshooting
 
-**Upgrading from 0.1.94.** Click 下载新版 0.2.26 in the lower left or use the notification to open GitHub. Download the new EXE from Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and run it once. You can skip uninstalling the old version. If you see a message that the old app is still running, quit it from the system tray and reopen the new EXE.
+**Upgrading from 0.1.94.** Click 下载新版 0.2.26 in the lower left or use the notification to open GitHub. Download the new EXE from Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and save any pending edits. Run the new EXE and check that the version in the lower left reads 0.2.26. You can leave the old app open and skip uninstalling it. If you see a message that the old app is still running, quit it from the system tray and reopen the new EXE.
 
 **How does 0.2.26 update?** The installed app checks once when you start it manually or it launches with League. Restoring the window from the system tray does not repeat the check. Hover over 检查程序更新 at the bottom left for the last result or click it to check again. Progress appears below the button and in a notification at the bottom right. If a new version is available, the app displays download progress, verifies the file and restarts automatically. This can happen during a match. Overlays may disappear briefly while League keeps running. Save or cancel any build edits first. If game data is syncing, the app update waits for it to finish.
 

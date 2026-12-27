@@ -6,7 +6,7 @@ A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. C
 
 **[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-**Upgrading from 0.1.94?** Click 下载新版 0.2.26 to open GitHub, download the EXE under Assets, exit the old app from the tray and run the new file once. You do not need to uninstall either version. Saved settings, personal builds and launch preferences carry over for the same Windows user.
+**Upgrading from 0.1.94?** Click 下载新版 0.2.26 to open GitHub and download the EXE under Assets. Save any pending edits, then run the new file. You can leave the old app open. No separate uninstall is needed. Saved settings, personal builds and launch preferences carry over for the same Windows user.
 
 ### Changes in 0.2.26
 
@@ -75,11 +75,17 @@ Hold `~` to see how the Augments, items and ability timing work together. Releas
 
 ![Draven’s playbook with four builds, Augment win rates, items and gameplay tips](docs/images/playbook.png)
 
+## Home screen
+
+The home screen highlights your current game phase. Expand 运行检查 to check borderless mode, launch with League, Chinese text recognition, win rate data and administrator access. A gold check mark means the item is ready.
+
+![Home screen in 0.2.26 with the League client running and all five checks passed](docs/images/desktop-home-0.2.26.png)
+
 ## Desktop database
 
 Browse champions and compare Augments by tier, or select an Augment to see which champions use it. To customize a build, copy one, edit the items or Augments and choose 保存并上场 (Save and enable). The database works even when League is closed.
 
-![Draven’s desktop page with Augment statistics, build notes and item order](docs/images/draven-guide.png)
+![Draven’s desktop page in 0.2.26 with Augment statistics, build notes and item order](docs/images/desktop-library-0.2.26.png)
 
 ## Build sources
 
