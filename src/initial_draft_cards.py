@@ -335,12 +335,35 @@ def identify_offer(image, frames, choices, directory, compact=False):
     return tuple(matched)
 
 
+# 卡莎 / 提莫 / 雷恩加尔 / 沃利贝尔(狗熊) / 凯特琳(女警) / 艾希(寒冰)
+ZHOU_MASTERY_HEROES = frozenset((145, 17, 107, 106, 51, 22))
+ZHOU_MASTERY_HINT = '此英雄是周大拿手英雄，可以选择换给周大'
+
+
+def _mastery_hint(frame):
+    """Small caption in the clear band below one matching hero card."""
+    x, y, w, h = frame
+    unit = w / CARD_WIDTH
+    inset = round(w * .04)
+    return (x + inset, y + h + max(2, round(6 * unit)),
+            w - 2 * inset, max(13, round(24 * unit)))
+
+
 def render_readings(frames, choices):
     """Set one line of type directly below each native hero name."""
     places = [(x + round(w*.085), y + round(h*.88), x + round(w*.915), y + round(h*.98))
               for x, y, w, h in frames]
     left, top = min(rect[0] for rect in places), min(rect[1] for rect in places)
     extent = [0, 0, max(rect[2] for rect in places)-left, max(rect[3] for rect in places)-top]
+    hints = []
+    for frame, hero in zip(frames, choices, strict=True):
+        if frame and hero in ZHOU_MASTERY_HEROES:
+            hx, hy, hw, hh = _mastery_hint(frame)
+            extent[0] = min(extent[0], hx-left)
+            extent[1] = min(extent[1], hy-top)
+            extent[2] = max(extent[2], hx+hw-left)
+            extent[3] = max(extent[3], hy+hh-top)
+            hints.append((hx, hy, hw, hh))
     runs = []
     for bounds, hero, frame in zip(places, choices, frames, strict=True):
         unit = frame[2]/CARD_WIDTH
@@ -388,6 +411,25 @@ def render_readings(frames, choices):
     for start, baseline, value, face, color, stroke in runs:
         draw.text((start-dx, baseline-dy), value, font=face, fill=color, anchor='ls',
                   stroke_width=stroke, stroke_fill=(14, 15, 23, 220))
+    for hx, hy, hw, hh in hints:
+        box = (hx-left-dx, hy-top-dy, hx+hw-left-dx, hy+hh-top-dy)
+        draw.rounded_rectangle(box, radius=max(2, round(hh*.2)),
+                               fill=(9, 16, 26, 220), outline=(206, 169, 104, 190), width=1)
+        face = font(max(9, round(10*hw/CARD_WIDTH)), text=ZHOU_MASTERY_HINT)
+        ink = face.getbbox(ZHOU_MASTERY_HINT)
+        text_w, text_h = max(1, ink[2]-ink[0]), max(1, ink[3]-ink[1])
+        if text_w > hw - 8:
+            scale = (hw - 8) / text_w
+            strip = Image.new('RGBA', (text_w+4, text_h+4))
+            ImageDraw.Draw(strip).text((2-ink[0], 2-ink[1]), ZHOU_MASTERY_HINT,
+                                       font=face, fill='#f3d38a')
+            strip = strip.resize((max(1, round(strip.width*scale)),
+                                  max(1, round(strip.height*scale))), Image.Resampling.LANCZOS)
+            image.alpha_composite(strip, (round(box[0]+(hw-strip.width)/2),
+                                          round(box[1]+(hh-strip.height)/2)))
+        else:
+            draw.text((round((box[0]+box[2])/2), round((box[1]+box[3])/2)),
+                      ZHOU_MASTERY_HINT, font=face, fill='#f3d38a', anchor='mm')
     return image, (left+dx, top+dy)
 
 

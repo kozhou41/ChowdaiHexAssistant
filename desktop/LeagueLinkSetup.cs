@@ -60,7 +60,8 @@ internal static partial class LeagueAutoStart {
         using (var stream=EmbeddedLink()) linkHash=InstallFile(stream,Helper);
         if (manualCopy && desktopHash!=null) ManagedRetirement.RecordCopy(AppDir,desktopHash,linkHash);
     }
-    const string ShortcutName = "海斗小抄";
+    const string ShortcutName = "周大海斗助手";
+    const string LegacyName = "海斗小抄";
     const string DesktopCreated = "DesktopShortcutCreated";
     const string LegacyDescription = "海克斯符文助手 · 随游戏启动设置";
 
@@ -150,7 +151,7 @@ internal static partial class LeagueAutoStart {
             return p!=null;
     }
     internal sealed class OlderPackageException : InvalidOperationException {
-        internal OlderPackageException() : base("本机已有更新版本，请打开新版「海斗小抄」。") {}
+        internal OlderPackageException() : base("本机已有更新版本，请打开新版「周大海斗助手」。") {}
     }
     internal static void RefreshManualShortcuts() {
         if (Packaged && SamePath(Executable,Installed) && !NewerInstalled()) UpdateShortcuts(true);
@@ -258,7 +259,7 @@ internal static partial class LeagueAutoStart {
     static void RegisterLogin(dynamic service,dynamic folder,bool replace) {
         dynamic d=service.NewTask(0);
         d.RegistrationInfo.Source=LinkSource;
-        d.RegistrationInfo.Description="海斗小抄 · 登录后等待英雄联盟，可在助手「随游戏启动」中关闭。";
+        d.RegistrationInfo.Description="周大海斗助手 · 登录后等待英雄联盟，可在助手「随游戏启动」中关闭。";
         d.Principal.UserId=UserSid;
         d.Principal.LogonType=3;
         d.Principal.RunLevel=0;
@@ -403,7 +404,7 @@ internal static partial class LeagueAutoStart {
                         prior.Issue="请确认是否恢复旧启动项";
                 } else if (prior.Issue==null) {
                     string product=FileVersionInfo.GetVersionInfo(file).ProductName;
-                    if (product!="海斗小抄" && product!="海克斯符文助手") prior.Issue="旧启动项已变更，已保留";
+                    if (product!="周大海斗助手" && product!="海斗小抄" && product!="海克斯符文助手") prior.Issue="旧启动项已变更，已保留";
                 }
             }
         }
@@ -892,7 +893,7 @@ internal static partial class LeagueAutoStart {
                 foreach (var special in new[]{Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory}) {
                     string dir=Environment.GetFolderPath(special);
                     if (String.IsNullOrWhiteSpace(dir)) return;
-                    foreach (string title in new[]{ShortcutName,"海克斯符文助手"}) {
+                    foreach (string title in new[]{ShortcutName,LegacyName,"海克斯符文助手"}) {
                         string shortcut=Path.Combine(dir,title+".lnk");
                         try {
                             if ((File.GetAttributes(shortcut)&FileAttributes.ReparsePoint)!=0 ||
@@ -1163,7 +1164,7 @@ internal static partial class ManagedRetirement {
                 using (var stream=new FileStream(h,FileAccess.Read)) {
                     CheckStreams(path);
                     var info=FileVersionInfo.GetVersionInfo(path);
-                    return info.ProductName=="海斗小抄" && info.ProductVersion==label && Digest(stream)==stamp.Exe;
+                    return (info.ProductName=="周大海斗助手" || info.ProductName=="海斗小抄") && info.ProductVersion==label && Digest(stream)==stamp.Exe;
                 }
             }
         } catch(Exception) { return false; }
@@ -1277,7 +1278,7 @@ internal static partial class ManagedRetirement {
         Manifest m;
         using (var s=new MemoryStream(doc))
             m=(Manifest)new DataContractJsonSerializer(typeof(Manifest)).ReadObject(s);
-        Require(m!=null && m.version=="r6" && (m.name=="海斗小抄" || (allowPriorTitle && m.name=="海克斯符文助手")) && m.files!=null
+        Require(m!=null && m.version=="r6" && (m.name=="周大海斗助手" || m.name=="海斗小抄" || (allowPriorTitle && m.name=="海克斯符文助手")) && m.files!=null
             && m.files.Length>0 && m.files.Length<=20000);
         var index=new Dictionary<string,Entry>(StringComparer.Ordinal);
         foreach (Entry e in m.files) {
@@ -1359,7 +1360,7 @@ internal static partial class ManagedRetirement {
         Protect(dir);
         string exe=Path.Combine(dir,Main);
         var version=FileVersionInfo.GetVersionInfo(exe);
-        Require(version.ProductVersion==s.Label && version.ProductName=="海斗小抄");
+        Require(version.ProductVersion==s.Label && (version.ProductName=="周大海斗助手" || version.ProductName=="海斗小抄"));
         var files=new Dictionary<string,string>{{Main,s.Exe}};
         // Upgrade staging can leave the exact historical desktop alone if
         // interrupted before the helper is installed. Never infer this for

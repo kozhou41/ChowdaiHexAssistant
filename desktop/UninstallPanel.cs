@@ -30,7 +30,7 @@ internal sealed class UninstallPanel : StackPanel {
         brush.Freeze(); return brush;
     }
     internal UninstallPanel() {
-        var heading=Label("SettingsTitle","卸载海斗小抄",0);
+        var heading=Label("SettingsTitle","卸载周大海斗助手",0);
         Children.Add(heading);
         Children.Add(Label("SettingsCopy","卸载时助手会自动退出。英雄联盟、WeGame 和系统中文识别组件不受影响。",8));
         Children.Add(new Border {Height=1,Background=Solid("#1AF0E6D2"),Margin=new Thickness(0,24,0,0)});
@@ -115,7 +115,7 @@ internal sealed partial class AssistantWindow {
     bool UninstallVisible { get { return Visible && skin!=null && skin.CurrentPage=="uninstall"; } }
     async Task RemoveAssistant(bool keep) {
         if(preview || !LeagueAutoStart.IsManagedDesktop)
-            throw new InvalidOperationException("请从开始菜单打开已安装的海斗小抄，再执行卸载。");
+            throw new InvalidOperationException("请从开始菜单打开已安装的周大海斗助手，再执行卸载。");
         if(removing || closing || exitRequested || busy || autoLaunchBusy || updatingData ||
             confirmingUpgrade || UpgradeHandoff.Pending || upgradeDownload!=null || UpgradeHandoff.InProgress)
             throw new InvalidOperationException("正在处理其他任务，请在完成后重试。");
@@ -163,7 +163,7 @@ internal static partial class Program {
                 UninstallPanel panel;
                 var shell=UninstallSurface(out panel);
                 { 
-                    var dialog=new Window { Title="卸载海斗小抄",Content=shell,WindowStartupLocation=WindowStartupLocation.CenterScreen,
+                    var dialog=new Window { Title="卸载周大海斗助手",Content=shell,WindowStartupLocation=WindowStartupLocation.CenterScreen,
                         Width=Math.Min(720,SystemParameters.WorkArea.Width),MaxHeight=SystemParameters.WorkArea.Height,
                         SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize, Background=shell.Background };
                     bool issued=false;
@@ -177,7 +177,7 @@ internal static partial class Program {
                 }
             }
         } catch(Exception e) {
-            MessageBox.Show(e.Message,"卸载海斗小抄",MessageBoxButton.OK,MessageBoxImage.Warning);
+            MessageBox.Show(e.Message,"卸载周大海斗助手",MessageBoxButton.OK,MessageBoxImage.Warning);
             return 2;
         }
     }

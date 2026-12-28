@@ -1,4 +1,4 @@
-# Hextech ARAM Cheat Sheet · 海斗小抄
+# Hextech ARAM Cheat Sheet · 周大海斗助手
 
 [简体中文](README.md) · **English**　|　By [@百香里_ on Bilibili](https://space.bilibili.com/147521399)
 

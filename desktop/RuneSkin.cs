@@ -516,7 +516,7 @@ internal sealed partial class LeagueSkin {
         bool ok=access==PlaybookReader.Access.Desktop;
         switch (access) {
             case PlaybookReader.Access.Desktop:
-                title="已开启"; detail="海斗小抄正在以管理员身份运行。"; break;
+                title="已开启"; detail="周大海斗助手正在以管理员身份运行。"; break;
             case PlaybookReader.Access.Reader:
                 title="仅按键检测"; detail="仅按键检测已授权。主程序仍可能读不到客户端信息。"; break;
             case PlaybookReader.Access.Pending:

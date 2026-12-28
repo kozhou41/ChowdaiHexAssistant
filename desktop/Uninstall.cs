@@ -16,7 +16,8 @@ internal static partial class LeagueAutoStart {
 
     static bool OwnedRemoval(RegistryKey key) {
         return key!=null && Object.Equals(key.GetValue("Owner"),RemoveOwner)
-            && Object.Equals(key.GetValue("DisplayName"),ShortcutName);
+            && (Object.Equals(key.GetValue("DisplayName"),ShortcutName)
+            || Object.Equals(key.GetValue("DisplayName"),LegacyName));
     }
     // Never publish the download location or an uncommitted staging copy.
     internal static void RegisterUninstall() {
@@ -50,7 +51,7 @@ internal static partial class LeagueAutoStart {
 
     static void CheckRemoval() {
         if (!IsManagedDesktop || NewerInstalled())
-            throw new InvalidOperationException("请从开始菜单打开当前安装的海斗小抄再卸载。");
+            throw new InvalidOperationException("请从开始菜单打开当前安装的周大海斗助手再卸载。");
         using(var key=Registry.CurrentUser.OpenSubKey(PreferenceKey)) {
             if (key==null || !Object.Equals(key.GetValue(VerifiedDesktop),Path.GetFileName(AppDir)))
                 throw new InvalidOperationException("程序版本已变化，请重新打开助手。");
@@ -116,13 +117,13 @@ internal static partial class LeagueAutoStart {
         foreach(var special in new[]{Environment.SpecialFolder.Programs,Environment.SpecialFolder.DesktopDirectory}) {
             string directory=Environment.GetFolderPath(special);
             if (String.IsNullOrWhiteSpace(directory)) continue;
-            foreach(string title in new[]{ShortcutName,"海克斯符文助手"}) {
+            foreach(string title in new[]{ShortcutName,LegacyName,"海克斯符文助手"}) {
                 string file=Path.Combine(directory,title+".lnk");
                 if (!File.Exists(file)) continue;
                 try {
                     if(!ManagedRetirement.RemoveShortcut(file,delegate {
                         dynamic shortcut=shell.CreateShortcut(file);
-                        return OwnedShortcut(shortcut,title==ShortcutName?ShortcutName:LegacyDescription,Installed);
+                        return OwnedShortcut(shortcut,title==ShortcutName?ShortcutName:(title==LegacyName?LegacyName:LegacyDescription),Installed);
                     })) remaining=true;
                 } catch(Exception) { remaining=true; }
             }
@@ -206,7 +207,7 @@ internal static partial class LeagueAutoStart {
                 :error is System.Runtime.InteropServices.COMException ? "无法清除 Windows 启动任务或快捷方式，请先在游戏联动中关闭自动启动。"
                 :error.Message;
             if (start) MessageBox.Show("卸载尚未完成。"+Environment.NewLine+reason+
-                Environment.NewLine+"请从安装目录重新打开助手后重试。","海斗小抄",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+                Environment.NewLine+"请从安装目录重新打开助手后重试。","周大海斗助手",MessageBoxButtons.OK,MessageBoxIcon.Warning);
             return 2;
         }
     }
@@ -252,13 +253,13 @@ try{
   }
   $gate.Dispose()
   if($state -eq 'PARTIAL'){
-    [void][Windows.Forms.MessageBox]::Show('部分文件无法核验或仍在使用，已保留。请检查助手目录、桌面和下载文件夹。','海斗小抄')
+    [void][Windows.Forms.MessageBox]::Show('部分文件无法核验或仍在使用，已保留。请检查助手目录、桌面和下载文件夹。','周大海斗助手')
   }else{
-    [void][Windows.Forms.MessageBox]::Show('海斗小抄已卸载。','海斗小抄')
+    [void][Windows.Forms.MessageBox]::Show('周大海斗助手已卸载。','周大海斗助手')
   }
 }catch{
   $gate.Dispose()
-  [void][Windows.Forms.MessageBox]::Show(('最后的程序文件未能移除。请退出助手后检查以下位置。'+[Environment]::NewLine+$target),'海斗小抄')
+  [void][Windows.Forms.MessageBox]::Show(('最后的程序文件未能移除。请退出助手后检查以下位置。'+[Environment]::NewLine+$target),'周大海斗助手')
   exit 2
 }""";
     static Process StartFinalizer(string digest) {

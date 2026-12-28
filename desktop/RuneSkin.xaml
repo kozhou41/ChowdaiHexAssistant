@@ -163,7 +163,7 @@
    <Grid x:Name="Caption" Background="Transparent" Margin="16,0,4,0">
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
      <Image x:Name="CaptionLogo" Width="24" Height="24" VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"/>
-     <TextBlock x:Name="CaptionTitle" Text="海斗小抄" FontSize="18" LineHeight="26" FontWeight="Bold" VerticalAlignment="Center" Margin="9,0,0,0"/>
+     <TextBlock x:Name="CaptionTitle" Text="周大海斗助手" FontSize="18" LineHeight="26" FontWeight="Bold" VerticalAlignment="Center" Margin="9,0,0,0"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
      <Button x:Name="Minimize" Style="{StaticResource Chrome}" ToolTip="最小化至托盘" AutomationProperties.Name="最小化至托盘"><Path Data="M 2,6 L 12,6" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14"/></Button>
@@ -197,7 +197,7 @@
       </StackPanel>
      </ScrollViewer>
      <StackPanel Grid.Row="1" x:Name="SidebarActions" Margin="10,4,10,14">
-      <Button x:Name="StarGitHub" Style="{StaticResource Action}" Background="#111C25" BorderBrush="#9C814D" Height="38" Padding="3,0" Margin="0,0,0,6" ToolTip="打开海斗小抄的 GitHub 仓库 · Hextech ARAM Cheat Sheet" AutomationProperties.Name="Star on GitHub">
+      <Button x:Name="StarGitHub" Visibility="Collapsed" Style="{StaticResource Action}" Background="#111C25" BorderBrush="#9C814D" Height="38" Padding="3,0" Margin="0,0,0,6" ToolTip="打开周大海斗助手的 GitHub 仓库 · Hextech ARAM Cheat Sheet" AutomationProperties.Name="Star on GitHub">
        <StackPanel Orientation="Horizontal">
         <!-- GitHub Octicons mark-github-16
 MIT License
@@ -330,7 +330,7 @@ SOFTWARE.
   </Ellipse>
   <TextBlock x:Name="Title" Text="检测中" FontSize="20" LineHeight="30" Style="{StaticResource SettingsValue}" Foreground="#C8AA6E"/>
  </StackPanel>
- <TextBlock x:Name="Headline" Text="海斗小抄" FontWeight="Bold" FontSize="32" LineHeight="48" Style="{StaticResource SettingsTitle}" Margin="0,5,0,2"/>
+ <TextBlock x:Name="Headline" Text="周大海斗助手" FontWeight="Bold" FontSize="32" LineHeight="48" Style="{StaticResource SettingsTitle}" Margin="0,5,0,2"/>
  <TextBlock x:Name="Description" Style="{StaticResource SettingsCopy}" FontSize="14" LineHeight="22" Foreground="#B6B3A9"/>
  <TextBlock x:Name="ConfirmedHero" Style="{StaticResource SettingsCopy}" FontSize="14" LineHeight="22" Foreground="#B6B3A9" Visibility="Collapsed"/>
  <Button x:Name="Primary" Style="{StaticResource Action}" HorizontalAlignment="Left" Visibility="Collapsed" Margin="0,6,0,0"/>
@@ -494,7 +494,7 @@ SOFTWARE.
          <StackPanel x:Name="DataDetails" Margin="0,6,0,0"/>
         </Expander>
        </Border>
-       <TextBlock Text="海斗小抄  ·  Hextech ARAM Cheat Sheet  ·  B 站 @百香里_" Style="{StaticResource SettingsCopy}" Margin="0,15,0,0"/>
+       <TextBlock Text="周大海斗助手  ·  Hextech ARAM Cheat Sheet  ·  B 站 @百香里_" Style="{StaticResource SettingsCopy}" Margin="0,15,0,0"/>
        <TextBlock Text="数据来源  czgreat/aramhex-data  ·  CC BY-NC 4.0" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
       </StackPanel>
       <StackPanel x:Name="OcrView" Visibility="Collapsed">
@@ -582,7 +582,7 @@ SOFTWARE.
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <StackPanel Margin="0,0,18,0">
          <TextBlock Text="随《英雄联盟》客户端启动" Style="{StaticResource SettingsValue}"/>
-         <TextBlock Text="登录 Windows 时运行轻量联动程序。打开联盟客户端时，海斗小抄自动启动。" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
+         <TextBlock Text="登录 Windows 时运行轻量联动程序。打开联盟客户端时，周大海斗助手自动启动。" Style="{StaticResource SettingsCopy}" Margin="0,4,0,0"/>
         </StackPanel>
         <CheckBox x:Name="AutoLaunchToggle" IsChecked="True" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" AutomationProperties.Name="随《英雄联盟》客户端启动"/>
        </Grid>
@@ -591,7 +591,7 @@ SOFTWARE.
          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
          <StackPanel Margin="0,0,18,0">
           <TextBlock Text="随《英雄联盟》客户端关闭" Style="{StaticResource SettingsValue}"/>
-          <TextBlock Text="客户端和对局都结束后，海斗小抄会在右下角提示并自动关闭，无需操作。" Style="{StaticResource SettingsCopy}" Margin="0,5,0,0"/>
+          <TextBlock Text="客户端和对局都结束后，周大海斗助手会在右下角提示并自动关闭，无需操作。" Style="{StaticResource SettingsCopy}" Margin="0,5,0,0"/>
          </StackPanel>
          <CheckBox x:Name="AutoExitToggle" IsChecked="True" Grid.Column="1" Style="{StaticResource LeaguePreferenceCheck}" IsEnabled="False" AutomationProperties.Name="随《英雄联盟》客户端关闭" AutomationProperties.HelpText="手动或自动启动时均可随客户端退出"/>
         </Grid>

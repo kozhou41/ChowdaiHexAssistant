@@ -569,7 +569,7 @@ internal static partial class PackageDownload {
 
     static void CheckVersion(string path, string version) {
         var info = FileVersionInfo.GetVersionInfo(path);
-        if (info.ProductName != "海斗小抄" || info.ProductVersion != version || info.FileVersion != version + ".0")
+        if ((info.ProductName != "周大海斗助手" && info.ProductName != "海斗小抄") || info.ProductVersion != version || info.FileVersion != version + ".0")
             throw new InvalidDataException("下载的程序或版本不匹配。");
     }
 

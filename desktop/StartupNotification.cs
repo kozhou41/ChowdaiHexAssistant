@@ -5,8 +5,8 @@ using System.Windows.Forms;
 
 // The notification belongs to this desktop, never to the game window.
 internal sealed class StartupNotification : Form {
-    internal const string AppName = "海斗小抄";
-    internal const string ClosingText = "检测到联盟客户端关闭，海斗小抄即将自动关闭";
+    internal const string AppName = "周大海斗助手";
+    internal const string ClosingText = "检测到联盟客户端关闭，周大海斗助手即将自动关闭";
     internal const int DisplayMs = 3200;
     internal const int ReleaseDisplayMs = 8000;
     static StartupNotification current;
@@ -48,7 +48,7 @@ internal sealed class StartupNotification : Form {
             timer.Interval=ReleaseDisplayMs;
             Cursor=Cursors.Hand;
         } else {
-            heading = ending ? AppName : (automatic ? "海斗小抄已随联盟启动" : "海斗小抄已启动");
+            heading = ending ? AppName : (automatic ? "周大海斗助手已随联盟启动" : "周大海斗助手已启动");
             message = ending ? ClosingText : "进入选人后，自动显示英雄胜率和符文推荐。";
         }
         Text = heading;

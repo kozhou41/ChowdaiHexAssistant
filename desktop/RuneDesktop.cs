@@ -81,12 +81,12 @@ internal static partial class Program {
         if (args.Length==0) {
             try { if (LeagueAutoStart.OpenInstalled()) return 0; }
             catch (LeagueAutoStart.OlderPackageException error) {
-                MessageBox.Show(error.Message, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(error.Message, "周大海斗助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
             catch (InvalidDataException error) {
                 Log("league package: "+error.Message);
-                MessageBox.Show(error.Message, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(error.Message, "周大海斗助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 2;
             }
             catch (Exception error) { Log("league local copy: "+error.Message); }
@@ -163,7 +163,7 @@ internal static partial class Program {
                 var name=new StringBuilder(256);
                 if (GetClassName(hwnd,name,name.Capacity)==0 ||
                     !name.ToString().StartsWith("WindowsForms10.Window.",StringComparison.Ordinal)) return true;
-                if (GetWindowText(hwnd,name,name.Capacity)==0 || name.ToString()!="海斗小抄") return true;
+                if (GetWindowText(hwnd,name,name.Capacity)==0 || name.ToString()!="周大海斗助手") return true;
                 if (found!=IntPtr.Zero) return false;
                 found=hwnd;
                 return true;
@@ -282,11 +282,11 @@ internal static partial class Program {
                 notices.Add("快捷方式更新未完成。" + error.Message);
             }
         }
-        if (!shown) notices.Add("已有窗口的版本不同或无法确认。请先从系统托盘退出海斗小抄，再手动打开新版。请勿在旧窗口开启或恢复联动。");
+        if (!shown) notices.Add("已有窗口的版本不同或无法确认。请先从系统托盘退出周大海斗助手，再手动打开新版。请勿在旧窗口开启或恢复联动。");
         if (notices.Count != 0) {
             string message = String.Join(Environment.NewLine, notices);
             Log("league link update: " + message);
-            MessageBox.Show(message, "海斗小抄", MessageBoxButtons.OK,
+            MessageBox.Show(message, "周大海斗助手", MessageBoxButtons.OK,
                 failed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
         }
         return failed ? 2 : 0;
@@ -329,7 +329,7 @@ internal static partial class Program {
                             catch (LeagueAutoStart.OlderPackageException error) {
                                 // A newer package won the race while this bundle was loading.
                                 Log("install confirmation: " + error.Message);
-                                MessageBox.Show(error.Message, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                MessageBox.Show(error.Message, "周大海斗助手", MessageBoxButtons.OK, MessageBoxIcon.Information);
                                 return 0;
                             }
                             catch (Exception ex) { Log("install confirmation: " + ex.Message); }
@@ -362,7 +362,7 @@ internal static partial class Program {
                         string log = Path.Combine(Output, "desktop.log");
                         string details = File.Exists(log) ? "\r\n\r\n启动日志\r\n" + log : "";
                         if (!automatic && !UpgradeHandoff.Pending)
-                            MessageBox.Show(error.Message + details, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            MessageBox.Show(error.Message + details, "周大海斗助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return 2;
                     }
                 }
@@ -588,7 +588,7 @@ internal sealed partial class AssistantWindow : Form {
     internal AssistantWindow(bool visualPreview) : this(visualPreview, false) { }
     internal AssistantWindow(bool visualPreview, bool deferWindow) {
         preview = visualPreview;
-        Text = "海斗小抄";
+        Text = "周大海斗助手";
         BackColor = Paper;
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -605,11 +605,11 @@ internal sealed partial class AssistantWindow : Form {
                              target.WorkingArea.Top + (target.WorkingArea.Height - ClientSize.Height) / 2);
         MaximizeBox = false; DoubleBuffered = true;
         Icon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
-        tray = new NotifyIcon { Icon = Icon, Text = "海斗小抄 · 正在准备", Visible = !preview };
+        tray = new NotifyIcon { Icon = Icon, Text = "周大海斗助手 · 正在准备", Visible = !preview };
         // This bridge never paints: it forwards native tray mouse/keyboard
         // menu activation after the canceled WinForms opening has unwound.
         var trayBridge=new ContextMenuStrip();
-        trayBridge.Items.Add(new ToolStripMenuItem("海斗小抄"));
+        trayBridge.Items.Add(new ToolStripMenuItem("周大海斗助手"));
         trayBridge.Opening+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
             e.Cancel=true;
             var anchor=TrayPopupAnchor.Capture(tray);
@@ -1260,7 +1260,7 @@ internal sealed partial class AssistantWindow : Form {
     }
     void UpdateCaption() {
         // The tray retains its full sentence. The home view has independent phase and service labels.
-        tray.Text = "海斗小抄 · " + currentTitle;
+        tray.Text = "周大海斗助手 · " + currentTitle;
         if (trayMenu!=null) trayMenu.SetState(currentTitle,paused,!busy&&(ActiveOrWaiting||paused),screen=="ready");
     }
     async void PrimaryAction() {
@@ -1286,7 +1286,7 @@ internal sealed partial class AssistantWindow : Form {
         long owner = Handle.ToInt64();
         try {
             if (!File.Exists(Program.Python) || !File.Exists(Path.Combine(Program.Bundle, @"mvp\vision\desktop_backend.py")))
-                throw new IOException("请先完整解压压缩包，再打开海斗小抄。");
+                throw new IOException("请先完整解压压缩包，再打开周大海斗助手。");
             Directory.CreateDirectory(Program.Output);
             result = await Task.Run(delegate {
                 if (closing) return new CheckResult { state = "cancelled" };
@@ -1891,7 +1891,7 @@ internal sealed partial class AssistantWindow : Form {
     }
     void HideToTray() {
         if (closing || preview) return;
-        Hide(); ShowInTaskbar = false; tray.Text = "海斗小抄 · " + currentTitle;
+        Hide(); ShowInTaskbar = false; tray.Text = "周大海斗助手 · " + currentTitle;
     }
     internal void RestoreWindow() {
         if (closing) return;

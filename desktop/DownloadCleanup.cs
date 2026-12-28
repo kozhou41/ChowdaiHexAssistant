@@ -19,7 +19,7 @@ internal static partial class ManagedRetirement {
         } finally { if(text!=IntPtr.Zero)Marshal.FreeCoTaskMem(text); }
     }
     static readonly Regex DownloadName=new Regex(
-        @"\A(?:HextechAssistant|海斗小抄|海克斯符文助手|海克斯助手)(?:[-_ ]v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})?(?: ?\([0-9]{1,5}\))?\.exe\z",
+        @"\A(?:HextechAssistant|周大海斗助手|海斗小抄|海克斯符文助手|海克斯助手)(?:[-_ ]v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})?(?: ?\([0-9]{1,5}\))?\.exe\z",
         RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     // Local catalogue of builds predating the current managed-install record.
     // Used only on explicit uninstall. Do not normalize the actual 0.0.100+

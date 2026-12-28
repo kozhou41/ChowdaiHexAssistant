@@ -156,8 +156,8 @@ def compile_desktop(work, version):
     references.extend(str(metadata / ('Windows.' + x + '.winmd')) for x in ('UI', 'Data', 'Foundation'))
     version_cs = work / 'ReleaseVersion.cs'
     version_cs.write_text(
-        '[assembly: System.Reflection.AssemblyTitle("海斗小抄")]\n'
-        '[assembly: System.Reflection.AssemblyProduct("海斗小抄")]\n'
+        '[assembly: System.Reflection.AssemblyTitle("周大海斗助手")]\n'
+        '[assembly: System.Reflection.AssemblyProduct("周大海斗助手")]\n'
         '[assembly: System.Reflection.AssemblyDescription("Hextech ARAM Cheat Sheet")]\n'
         '[assembly: System.Reflection.AssemblyCompany("B 站 @百香里_")]\n'
         f'[assembly: System.Reflection.AssemblyInformationalVersion("{version}")]\n'
@@ -189,7 +189,7 @@ def verify(work, target):
     raw = subprocess.check_output([str(pwsh), '-NoProfile', '-NonInteractive', '-File',
                                    str(ROOT / 'tests/verify_bundle.ps1'), '-Exe', str(target),
                                    '-Parent', str(parent), '-Recovery'], timeout=180)
-    (BUILD/'verified.json').write_bytes(raw)
+    (work/'verified.json').write_bytes(raw)
     digest = (work / 'payload.id').read_text(encoding='ascii')
     cache = parent / ('r6-' + digest[:20])
     if json.loads(raw)['directory'] != cache.name or (cache / '.complete').read_text('utf8') != digest:
@@ -201,7 +201,7 @@ def verify(work, target):
     env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
     env.update(LOL_NODE=str(cache/'runtime/node/node.exe'), LOL_BUTTON_TEMPLATE=str(cache/'resources/海克斯强化按钮.png'), LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
                LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
-    with (BUILD/'tests.log').open('wb') as out:
+    with (work/'tests.log').open('wb') as out:
         subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
                     str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, stdout=out, stderr=subprocess.STDOUT, timeout=240)
 
@@ -212,6 +212,7 @@ def main():
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
     parser.add_argument('--version', default='0.2.28')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
+    parser.add_argument('--out', type=Path, help='Output EXE path (default: build/HextechAssistant-<version>.exe)')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
         parser.error('Use 64-bit Python 3.14 on Windows.')
@@ -219,11 +220,11 @@ def main():
         parser.error('Version must be numeric, e.g. 0.1.88')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', opts.sha256):
         parser.error('Expected SHA-256 is not valid')
-    BUILD.mkdir(exist_ok=True)
-    output = BUILD / f'HextechAssistant-{opts.version}.exe'
+    output = (opts.out if opts.out else BUILD / f'HextechAssistant-{opts.version}.exe').resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
     if output.resolve() == opts.seed.resolve():
         parser.error('Keep the input EXE outside the output path')
-    work = BUILD / ('tmp-' + uuid.uuid4().hex)
+    work = output.parent / ('tmp-' + uuid.uuid4().hex)
     work.mkdir()
     try:
         with opts.seed.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
@@ -237,7 +238,7 @@ def main():
         os.replace(target, output)
         print(f'{sha(output)}  {output}')
     finally:
-        if work.resolve().parent == BUILD.resolve() and work.name.startswith('tmp-'):
+        if work.name.startswith('tmp-') and work.exists():
             shutil.rmtree(work)
 
 

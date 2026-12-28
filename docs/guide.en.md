@@ -20,7 +20,7 @@ When you launch the installed app yourself or it opens with League, it requests 
 Check 运行状态 → 管理员权限 (Status → Administrator access).
 
 - **已开启 (Enabled)** means the app itself is running as administrator. This helps it read information from an elevated League client and detect `~` in game.
-- **普通权限 (Standard)** means champion select details or the `~` shortcut may be unavailable. To retry full access, quit from the system tray and reopen 海斗小抄 from the Start menu.
+- **普通权限 (Standard)** means champion select details or the `~` shortcut may be unavailable. To retry full access, quit from the system tray and reopen 周大海斗助手 from the Start menu.
 - **仅按键检测 (Key detection only)** means only the component that detects `~` has administrator access. The main app still runs with standard permissions. When 授权按键检测 is available, you can request this limited option. You can also open the playbook from the round icon in game.
 
 <details>
@@ -34,7 +34,7 @@ Get-FileHash -LiteralPath .\HextechAssistant-0.2.28.exe -Algorithm SHA256
 
 Compare the entire hash for the same file and release. If it differs, do not run the file. Download it again from the release page.
 
-The first manual launch saves a copy under `%LOCALAPPDATA%\LOLHextechAssistant\app` and adds 海斗小抄 shortcuts to your desktop and Start menu. You can then use either shortcut. Deleting the download leaves the local copy in place. If you remove the desktop shortcut, the app respects that choice.
+The first manual launch saves a copy under `%LOCALAPPDATA%\LOLHextechAssistant\app` and adds 周大海斗助手 shortcuts to your desktop and Start menu. You can then use either shortcut. Deleting the download leaves the local copy in place. If you remove the desktop shortcut, the app respects that choice.
 
 </details>
 
@@ -110,7 +110,7 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 **What if the download fails?** Starting with 0.2.28, the app can retry a temporary version check failure after trying the backup endpoint. It can retry the package request twice before the transfer starts. Wait before retrying if GitHub limits requests. If your old app cannot download the update, run the new EXE from the [official releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) without uninstalling first.
 
-**What happens to my settings and old versions?** Under the same Windows account, the new version keeps saved settings and personal builds. If launch with League was enabled, it now opens the new version. If it was off, it stays off. Once the new version starts successfully, it cleans up verified older installations and caches. Downloaded EXEs, copies you made elsewhere and files still in use may remain. Use 海斗小抄 in the Start menu going forward. If the download or verification fails, the current version stays in place.
+**What happens to my settings and old versions?** Under the same Windows account, the new version keeps saved settings and personal builds. If launch with League was enabled, it now opens the new version. If it was off, it stays off. Once the new version starts successfully, it cleans up verified older installations and caches. Downloaded EXEs, copies you made elsewhere and files still in use may remain. Use 周大海斗助手 in the Start menu going forward. If the download or verification fails, the current version stays in place.
 
 **Game data.** [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) checks upstream hourly. Verified statistics and matching game definitions go to the [data branch](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data). The app checks hourly while idle and keeps the last valid copy during a match or if a download fails. The date in the footer is the statistical cutoff, not the time of the last check. The Data Updates page (启动与诊断 → 数据更新) shows the time, batch and last 50 local sync results, including checks that found no new data. New builds from creators are curated separately.
 
@@ -130,7 +130,7 @@ After a verified sync, recommendations drop unavailable augments and completed i
 
 ## Uninstall
 
-1. Open 启动与诊断 → 卸载, or find 海斗小抄 under Apps in Windows Settings and choose Uninstall.
+1. Open 启动与诊断 → 卸载, or find 周大海斗助手 under Apps in Windows Settings and choose Uninstall.
 2. **Personal settings and builds are permanently deleted by default.** Check 保留个人设置和自建套路 to keep them for a future installation.
 3. Choose 一键卸载, review the message and click 确认卸载. The app exits and removes verified installations for the current Windows user, launch integration, shortcuts, caches and logs. League, WeGame and Windows OCR stay installed.
 
