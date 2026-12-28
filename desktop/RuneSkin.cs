@@ -207,6 +207,7 @@ internal sealed partial class LeagueSkin {
         UpdateMessage("正在检查版本…");
     }
     internal void ShowVersionResult(AssistantUpdate.Result result, bool manual) {
+        return; // Updates are distributed manually by the maintainer.
         if (upgrading) return;
         CheckAppUpdate.IsEnabled = true;
         CheckAppUpdate.ToolTip="上次检查 "+DateTime.Now.ToString("HH:mm")+"  "+result.Message+"\n独立启动时自动检查，托盘唤回不重复检查。";
@@ -232,6 +233,7 @@ internal sealed partial class LeagueSkin {
         UpdateMessage(manual && result.Available == null ? result.Message : "");
     }
     void DisplayUpgrade() {
+        return; // Updates are distributed manually by the maintainer.
         var link = Button("OpenRelease");
         link.Visibility = offeredUpgrade == null ? Visibility.Collapsed : Visibility.Visible;
         if (offeredUpgrade == null) return;

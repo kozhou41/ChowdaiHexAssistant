@@ -45,8 +45,8 @@ internal static partial class Program {
             if (args.Length>0 && args[0]==LeagueAutoStart.UninstallWorkerArg) return LeagueAutoStart.RunUninstallWorker(args);
             if (args.Length==1 && args[0]=="--uninstall") return ShowUninstall();
             if (args.Length>0 && args[0]==UpgradeHandoff.Argument) {
-                if (args.Length!=2) return 2;
-                return UpgradeHandoff.Activate(args[1],delegate { return UpgradeHandoff.Finish(RunDesktop(null)); });
+                // Updates are distributed manually; never activate an upgrade handoff.
+                return 2;
             }
             // A double click or a listener wake-up during preflight must not
             // publish a version or change shortcuts behind the coordinator.
@@ -657,7 +657,6 @@ internal sealed partial class AssistantWindow : Form {
             else {
                 StartupNotification.Notify(this, false, false);
                 if (Program.RolledBack) skin.EndUpgrade("新版未能启动，已恢复原版本");
-                else CheckVersion(false);
                 await Task.WhenAll(CheckAndStart(false), UpdateAutoLaunch(null));
             }
         };
@@ -697,7 +696,6 @@ internal sealed partial class AssistantWindow : Form {
         skin.Minimize.Click += delegate { HideToTray(); };
         skin.Close.Click += delegate { HideToTray(); };
         if (LeagueAutoStart.IsManagedDesktop) skin.RequestUpgrade=RequestUpgrade;
-        skin.CheckAppUpdate.Click += delegate { CheckVersion(true); };
         skin.RemoveAssistant=RemoveAssistant;
         // Warm on navigation intent. Direct navigation still calls library.Open().
         skin.NavLibrary.MouseEnter += delegate { if (!preview && !closing) skin.PrepareLibrary(); };
@@ -841,7 +839,6 @@ internal sealed partial class AssistantWindow : Form {
         BeginInvoke((MethodInvoker)(async delegate {
             if (closing || IsDisposed) return;
             StartupNotification.Notify(this, false, true);
-            CheckVersion(false);
             await CheckAndStart(false);
         }));
     }
@@ -860,6 +857,7 @@ internal sealed partial class AssistantWindow : Form {
         return !closing && !removing && !exitRequested && !busy && !autoLaunchBusy && !confirmingUpgrade && !EditingPlan;
     }
     void ShowUpgradeResult(string message,bool installed=false) {
+        return; // Updates are distributed manually by the maintainer.
         if (skin!=null) skin.EndUpgrade(message,installed);
         StartupNotification.UpdateRelease(message);
         if (!Visible && !StartupNotification.IsShowing && !closing && !IsDisposed) {
@@ -872,6 +870,7 @@ internal sealed partial class AssistantWindow : Form {
         }
     }
     async void RequestUpgrade() {
+        return; // Updates are distributed manually by the maintainer.
         if (preview || closing || exitRequested || checkingVersion || UpgradeHandoff.Pending || upgradeDownload!=null
             || lastVersion==null || lastVersion.Available==null || !LeagueAutoStart.IsManagedDesktop) return;
         if (!CanRestartForUpgrade()) {
@@ -993,6 +992,7 @@ internal sealed partial class AssistantWindow : Form {
         }
     }
     async void CheckVersion(bool manual) {
+        return; // Updates are distributed manually by the maintainer.
         if (upgradeDownload!=null || UpgradeHandoff.Pending) return;
         if (closing || exitRequested || IsDisposed || (Program.RolledBack && !manual)) return;
         if (manual) manualVersionCheck = true;
@@ -1017,6 +1017,7 @@ internal sealed partial class AssistantWindow : Form {
         manualVersionCheck = false;
     }
     void ApplyVersionResult(AssistantUpdate.Result result, bool manual) {
+        return; // Updates are distributed manually by the maintainer.
         if (!result.Failed) {
             lastVersion = result;
             // One request per launch. A manual check sharing the same HTTP
@@ -1032,6 +1033,7 @@ internal sealed partial class AssistantWindow : Form {
             skin.EndUpgrade("保存或取消套路编辑后自动更新");
     }
     void RefreshReleaseNotice() {
+        return; // Updates are distributed manually by the maintainer.
         if (UninstallVisible || pendingRelease==null || preview || closing || exitRequested || checkingVersion || UpgradeHandoff.InProgress
             || UpgradeHandoff.Pending || upgradeDownload!=null || !CanRestartForUpgrade()) return;
         if (LeagueAutoStart.IsManagedDesktop) {

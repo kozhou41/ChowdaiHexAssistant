@@ -114,21 +114,10 @@ internal sealed class StartupNotification : Form {
     internal static void Notify(Form host, bool ending, bool automatic) {
         ShowNotice(host, ending, automatic, null, null);
     }
-    internal static void NotifyCheckFailure(Form host, string reason, Action visit) {
-        ShowNotice(host,false,false,null,visit,reason);
-    }
-    internal static void NotifyRollback(Form host, Action visit) {
-        ShowNotice(host,false,false,null,visit);
-    }
-    internal static void NotifyRelease(Form host, Version available, Action visit) {
-        ShowNotice(host, false, false, available, visit);
-    }
-    internal static void UpdateRelease(string text) {
-        if (current==null || current.openRelease==null || current.IsDisposed || current.message==text) return;
-        current.message=text;
-        current.AccessibleDescription=text;
-        current.Invalidate();
-    }
+    internal static void NotifyCheckFailure(Form host, string reason, Action visit) { }
+    internal static void NotifyRollback(Form host, Action visit) { }
+    internal static void NotifyRelease(Form host, Version available, Action visit) { }
+    internal static void UpdateRelease(string text) { }
     internal static void HideRelease() {
         if (current != null && current.openRelease != null) current.Close();
     }
