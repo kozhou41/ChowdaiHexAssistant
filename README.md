@@ -1,8 +1,8 @@
-# 海斗小抄 · Hextech ARAM Cheat Sheet
+# 周大海斗助手 · ChowdaiHexAssistant For Chowdai's Friends
 
 **简体中文** · [English](README.en.md)　｜　B 站 UP 主 [@百香里_](https://space.bilibili.com/147521399)
 
-《英雄联盟》国服海克斯大乱斗助手。选人时看英雄胜率，发牌时看哪些符文适合这套打法，进商店就能看到下一件装备。
+周大参与改进后提供给朋友用的《英雄联盟》国服海克斯大乱斗助手。选人时看英雄胜率，发牌时看哪些符文适合这套打法，进商店就能看到下一件装备。
 
 **[下载 Windows 版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [使用说明](docs/guide.md) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
